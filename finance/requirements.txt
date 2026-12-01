@@ -1,5 +1,5 @@
 fastapi==0.165.0
-uvicorn==0.54.0
+uvicorn==0.55.0
 httpx==0.29.0
 h2==4.4.1
 webauthn==3.0.1
