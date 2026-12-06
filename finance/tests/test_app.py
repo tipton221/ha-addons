@@ -2808,3 +2808,56 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         rows = {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}
         assert rows["Streaming"]["used"] == "$8.00"
         assert "credits_soon" in c.get("/api/inbox").json()
+
+
+def test_card_credit_badges_and_bill_takeover(tmp_path, monkeypatch):
+    from datetime import timedelta
+    t = D.today()
+    day = lambda n: (t - timedelta(days=n)).isoformat()
+    rows = []
+    for i in (1, 2, 3):  # two credits on one card from the same bank merchant, told apart by amount
+        rows.append((f"s{i}", "card", day(30 * i), "ACME CARD SVCS", "Acme Card", -7.0, 0, None, None, 1))
+        rows.append((f"d{i}", "card", day(30 * i + 3), "ACME CARD SVCS", "Acme Card", -10.0, 0, None, None, 1))
+    rows += [("r1", "card", day(5), "ACME CARD SVCS", "Acme Card", -45.0, 0, None, None, 1),   # a refund
+             ("w1", "card", day(4), "STREAM CREDIT", None, -30.0, 0, None, None, 1),            # words, but too much
+             ("w2", "card", day(3), "STREAM CREDIT", None, -12.0, 0, None, None, 1),
+             ("w3", "card", day(2), "STREAM CREDIT", None, -12.0, 0, None, None, 1)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO credits (name, account_id, amount, period, match, sort) VALUES "
+                     "('Coffee', 'card', 7, 'month', 'coffee credit', 1), ('Lunch', 'card', 10, 'month', 'lunch credit', 2), "
+                     "('Streaming', 'card', 12, 'month', 'stream credit', 3)")
+        conn.execute("INSERT INTO bills (name, match, amount, cadence, kind) VALUES "
+                     "('Coffee credit', 'acme card', 7, 'monthly', 'income'), ('Lunch credit', 'acme card', 10, 'monthly', 'income')")
+        conn.execute("UPDATE transactions SET credit_id=0 WHERE id='w3'")  # marked not a card credit
+        conn.execute("UPDATE transactions SET bill_id=(SELECT id FROM bills WHERE name='Coffee credit') WHERE id LIKE 's%'")
+        conn.execute("UPDATE transactions SET bill_id=(SELECT id FROM bills WHERE name='Lunch credit') WHERE id LIKE 'd%'")
+
+    def badges(c):
+        out = {}
+        for g in c.get("/api/inbox").json()["groups"]:
+            for x in g["items"]:
+                out[x["id"]] = (x["credit"], x["bill"]["name"] if x["bill"] else None)
+        return out
+
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        b = badges(c)
+        assert b["w1"][0] is None and b["w2"][0] == "Streaming" and b["w3"][0] is None
+        assert b["s1"] == (None, "Coffee credit") and b["d1"] == (None, "Lunch credit")
+        with db.connect() as conn:
+            ids = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM bills")}
+        assert c.post(f"/api/bills/{ids['Coffee credit']}/delete", headers=H).json()["credit"] == "Coffee"
+        b = badges(c)
+        assert [b[f"s{i}"] for i in (1, 2, 3)] == [("Coffee", None)] * 3
+        assert b["d1"] == (None, "Lunch credit") and b["r1"] == (None, None)
+        assert c.post(f"/api/bills/{ids['Lunch credit']}/delete", headers=H).json()["credit"] == "Lunch"
+        # New credits are recognized by the bill's merchant and amount; the refund still isn't one.
+        with db.connect() as conn:
+            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, merchant, amount, pending, reviewed) "
+                         "VALUES ('plaid', 'n1', 'card', ?, 'ACME CARD SVCS', 'Acme Card', -7.0, 0, 1), "
+                         "('plaid', 'n2', 'card', ?, 'ACME CARD SVCS', 'Acme Card', -10.0, 0, 1)", (day(1), day(1)))
+        b = badges(c)
+        assert b["n1"][0] == "Coffee" and b["n2"][0] == "Lunch" and b["d2"][0] == "Lunch" and b["r1"][0] is None
+        got = {x["name"]: x for g in c.get("/api/credits").json()["groups"] for x in g["items"]}
+        assert got["Coffee"]["used"] == "$7.00" and got["Lunch"]["used"] == "$10.00"

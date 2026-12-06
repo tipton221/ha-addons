@@ -43,6 +43,11 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.44:
+
+- Card credit badges: transaction rows carry `credit`, the name of the card credit a money in counts toward. Each money in counts toward at most one credit, by the strongest reason: assigned in the editor, tagged to the credit's income bill, a merchant and amount taken over from a deleted income bill, or the credit's match words with an amount no more than the credit's (plus 15% or $1 for tax). Money in marked "not a card credit" gets no badge.
+- Deleting an income bill that stands for a card credit hands it to the credit first: its past money in is assigned to the credit and marked not a bill, and the credit keeps the bill's merchants and amount to recognize future ones. The credit is the one tied to the bill, else the one its money in already counts toward, else the only credit on the same card sharing a word of its name; the delete response names it (`credit`), or gives null when none fits.
+
 Version 2.2.43:
 
 - Card credits (`finance/app/credits.py`): statement credits a card gives each month, quarter, half year, or year. Money in counts toward one when assigned to it in the transaction editor, or when it's on the credit's card and tagged to the credit's income bill or contains every word of its match text. A credit dated in the first 3 days of a period counts for the period before if that one had room (credits post after the purchase). Credits can be marked used by hand (for ones that never show on the card), hidden, or given a new amount. `GET /api/credits`, `POST /api/credits/import` (a starting list, sent once by the app), `POST /api/credits/{id}`; `credits_soon` in `/api/inbox`. One daytime notification lists credits with money left that end within 5 days, each once per period.
