@@ -329,6 +329,7 @@ class Database:
                 ("is_payday", "INTEGER NOT NULL DEFAULT 0"),  # the paycheck that sets paydays
                 ("archived_on", "TEXT"),                    # set when archived: tags charges up to this date only
                 ("window_months", "INTEGER"),               # paid any time up to N months before the due date
+                ("price_ignored", "REAL"),                  # a new price the user chose to ignore
             ],
         }
         for table, cols in wanted.items():

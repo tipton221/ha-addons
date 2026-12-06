@@ -265,6 +265,7 @@ def _bill_status(db: Database, today: date) -> list[dict]:
         b["last_amount"] = row["amount"] if row else None
         # The card it is paid with: the one chosen in the editor, else the card of the last charge.
         b["auto_account_id"] = hit[3] if hit else None
+        b["price_change"] = _price_change(b, charges, today)
         b["account_choice"] = b.get("account_id")
         b["account_id"] = b["account_choice"] or b["auto_account_id"]
         cadence = b["cadence"]
@@ -322,6 +323,35 @@ def _bill_status(db: Database, today: date) -> list[dict]:
             advance(date.fromisoformat(row["date"]), cadence) + timedelta(days=STALE_GRACE_DAYS) < today)
         b["monthly_equivalent"] = b["amount"] * PER_MONTH.get(cadence, 1 / step_months(cadence))
     return bills
+
+
+PRICE_MIN_DIFF = 0.25    # a charge at least this far from a bill's amount is a new price
+PRICE_SPREAD = 0.50      # ... when within 50% of it (further is probably another purchase)
+PRICE_TIMING_DAYS = 7    # ... and dated within a week of when the bill was next due
+
+
+def _price_change(b: dict, charges: list, today: date) -> dict | None:
+    """A fixed bill whose latest charge came at a different price: {"from", "to", "date"}. Only the
+    bill's own charge counts: from its merchant, within 50% of the amount, and dated near when it
+    was next due after the last charge at the old price (so an order from a bill's merchant, like a
+    store next to its membership, isn't taken for a new price). charges are newest first."""
+    if b.get("varies") or b.get("kind") == "income" or b.get("archived_on") or b.get("cadence") == "biweekly":
+        return None
+    amount = b["amount"] or 0
+    own = [c for c in charges if has_key(b, c[0]) and abs(c[2] - amount) <= PRICE_SPREAD * max(amount, c[2])]
+    if not own:
+        return None
+    latest = own[0]
+    new = round(latest[2], 2)
+    if abs(new - amount) < PRICE_MIN_DIFF or (b.get("price_ignored") is not None and abs(new - b["price_ignored"]) < 0.005):
+        return None
+    when = date.fromisoformat(latest[1])
+    if (today - when).days > step_months(b["cadence"]) * 31:
+        return None  # an old charge: the bill has charged its amount since, or not at all
+    before = next((c for c in own[1:] if amount_matches(b, c[2]) and c[1] < latest[1]), None)
+    if not before or abs((advance(date.fromisoformat(before[1]), b["cadence"]) - when).days) > PRICE_TIMING_DAYS:
+        return None
+    return {"from": round(amount, 2), "to": new, "date": latest[1]}
 
 
 def has_key(bill: dict, key: str) -> bool:

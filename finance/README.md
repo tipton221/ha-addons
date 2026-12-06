@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.41:
+
+- Bill price changes: a fixed bill whose own charge (its merchant, within 50% of the amount, dated within a week of when it was next due) came at a different price shows `price_change` in `/api/bills`, and a notification says so once per new price. `POST /api/bills/{id}/price` with `update` makes it the bill's amount (past charges are tagged to the bill by hand first, so they keep the tag) or with `ignore` stops offering that price.
+
 Version 2.2.40:
 
 - A pending charge whose posted charge Plaid has already linked to it is merged at once, even when the bank has Plaid keep listing it as pending for a while, so the two aren't counted twice; a later sync doesn't bring it back. Pending charges left over from before are cleared on the next sync.

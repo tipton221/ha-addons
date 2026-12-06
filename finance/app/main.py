@@ -35,7 +35,7 @@ from .investments import PLANS, limits, returns
 from .loans import loans
 from .apns import APNs
 from .push import after_sync_message, send as push_send, vapid_keys
-from .bills import CADENCES, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
+from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
 from .compare import compare_all
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
                        spending_rows)
@@ -148,9 +148,24 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 results["ynab_names"] = apply_ynab_names(db)  # once; the Compare page can run it again
         try:
             results["push"] = await notify_after_sync()
+            results["price_push"] = await notify_price_changes()
         except Exception:
             log.exception("Push notification failed")
         return results
+
+    async def notify_price_changes() -> int:
+        """One notification for bills that newly charged a different price (each price told once).
+        The change stays on the bill in Bills until it's updated or ignored."""
+        told = set(json.loads(db.get_kv("price_told") or "[]"))
+        changes = [b for b in bill_status(db, today()) if b.get("price_change")]
+        fresh = [b for b in changes if f"{b['id']}:{b['price_change']['to']:.2f}" not in told]
+        if not fresh:
+            return 0
+        db.set_kv("price_told", json.dumps(sorted(told | {f"{b['id']}:{b['price_change']['to']:.2f}" for b in fresh})))
+        lines = [f"{b['name']} {money(b['price_change']['from'])} → {money(b['price_change']['to'])}" for b in fresh]
+        title = "A bill changed price" if len(fresh) == 1 else f"{len(fresh)} bills changed price"
+        return await notify({"title": title, "body": ", ".join(lines) + ". Open Bills to update it.",
+                             "badge": inbox_count() + account_issues(), "url": "/bills"})
 
     apns = APNs(settings.data_dir / "apns.p8", settings.apns_key_id, settings.apple_app_id)
 
@@ -1201,6 +1216,39 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     # ---------- Bills JSON for the native app ----------
 
+    def price_change_json(b: dict) -> dict | None:
+        c = b.get("price_change")
+        if not c:
+            return None
+        up = c["to"] > c["from"]
+        return {"from": money(c["from"]), "to": money(c["to"]), "up": up,
+                "text": f"Charged {money(c['to'])} on {shortdate(c['date'])}, {'up' if up else 'down'} from {money(c['from'])}."}
+
+    @app.post("/api/bills/{bill_id}/price")
+    async def bill_price(bill_id: int, request: Request):
+        """A bill's new price: "update" makes it the bill's amount (past charges keep their tag);
+        "ignore" leaves the amount and stops suggesting this price."""
+        body = await request.json()
+        b = next((x for x in bill_status(db, today()) if x["id"] == bill_id), None)
+        if not b or not b.get("price_change"):
+            raise HTTPException(400, "No new price to apply")
+        new = b["price_change"]["to"]
+        with db.connect() as conn:
+            if body.get("action") == "ignore":
+                conn.execute("UPDATE bills SET price_ignored=? WHERE id=?", (new, bill_id))
+                return {"ok": True}
+        # Tag the charges that count for the bill now by hand, so they keep the tag at the new price,
+        # then change the amount.
+        rows = [r for r in list_transactions(db, limit=0) if r.get("bill_id") is None and has_key(b, merchant_key(r))]
+        ids = [t["id"] for t in resolve(db, rows) if t.get("bill") and t["bill"]["id"] == bill_id]
+        when = b["price_change"]["date"]
+        latest = [r["id"] for r in rows if r["date"] == when and abs(abs(r["amount"]) - new) < 0.005]
+        with db.connect() as conn:
+            conn.executemany("UPDATE transactions SET bill_id=? WHERE source='plaid' AND id=?",
+                             [(bill_id, i) for i in dict.fromkeys(ids + latest)])
+            conn.execute("UPDATE bills SET amount=?, price_ignored=NULL WHERE id=?", (new, bill_id))
+        return {"ok": True}
+
     def bill_json(b: dict, labels: dict[str, dict]) -> dict:
         """One bill or income, with the line the page shows under its name and the form's values."""
         income = b["kind"] == "income"
@@ -1231,6 +1279,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "amount": f"{'≈ ' if b.get('varies') else ''}{'+' if income else ''}{money(b['amount'])}",
             "subtitle": " · ".join(parts), "account": account["label"] if account else None, "note": note, "warn": warn,
             "inactive": not ((b["active"] or income) and not b.get("stale") and not b["archived_on"]),
+            "price_change": price_change_json(b),
             "archived": bool(b["archived_on"]),
             "form": {  # what the editor starts with
                 "kind": b["kind"], "name": b["name"], "amount": round(b["amount"] or 0, 2), "cadence": choice,
