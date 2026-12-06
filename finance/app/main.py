@@ -2111,6 +2111,46 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                         if (shown := [c for c in items if not c["hidden"]]) else None),
         }
 
+    @app.post("/api/credits")
+    async def credit_add(request: Request):
+        """Add a credit of your own: a name, the card, the amount each period, and either the words its
+        description contains or manual (it never shows on the card, so it's marked used by hand)."""
+        body = await request.json()
+        name = str(body.get("name") or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "Enter a name")
+        try:
+            amount = round(float(body.get("amount")), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Enter the amount as a number")
+        if amount <= 0:
+            raise HTTPException(400, "The amount must be more than zero")
+        period = body.get("period") or "month"
+        if period not in card_credits.PERIODS:
+            raise HTTPException(400, "Pick how often it repeats")
+        acct = body.get("account_id") or None
+        manual = bool(body.get("manual"))
+        match = "" if manual else str(body.get("match") or "").strip()[:80]
+        with db.connect() as conn:
+            if acct and not conn.execute("SELECT 1 FROM accounts WHERE source='plaid' AND account_id=?", (acct,)).fetchone():
+                raise HTTPException(400, "Pick a card")
+            sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM credits").fetchone()[0]
+            cur = conn.execute("INSERT INTO credits (name, account_id, amount, period, match, manual, sort) "
+                               "VALUES (?, ?, ?, ?, ?, ?, ?)", (name, acct, amount, period, match, 1 if manual else 0, sort))
+        db.set_kv("credits_imported", "1")  # so the app doesn't add its starting list on top
+        return {"ok": True, "id": cur.lastrowid}
+
+    @app.post("/api/credits/{credit_id}/delete")
+    async def credit_delete(credit_id: int):
+        """Remove a credit. Money in assigned to it goes back to being matched automatically."""
+        with db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM credits WHERE id=?", (credit_id,)).fetchone():
+                raise HTTPException(404, "Credit not found")
+            conn.execute("UPDATE transactions SET credit_id=NULL WHERE credit_id=?", (credit_id,))
+            conn.execute("DELETE FROM credit_marks WHERE credit_id=?", (credit_id,))
+            conn.execute("DELETE FROM credits WHERE id=?", (credit_id,))
+        return {"ok": True}
+
     @app.post("/api/credits/import")
     async def credits_import(request: Request):
         """Add a starting list of credits (the app sends it once). Ones already there by name and card

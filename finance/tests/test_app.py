@@ -2817,6 +2817,19 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         assert item["account"] == "Card A" and item["form"]["name"] == "Video credit"
         badges = {x["id"]: x["credit"] for g in c.get("/api/inbox").json()["groups"] for x in g["items"]}
         assert badges["a"] == "Video credit" and badges["b"] == "Video credit"
+        # Credits of your own can be added and removed.
+        assert c.post("/api/credits", json={"name": "", "amount": 5}, headers=H).status_code == 400
+        assert c.post("/api/credits", json={"name": "Gym", "amount": 5, "account_id": "nope"}, headers=H).status_code == 400
+        r = c.post("/api/credits", json={"name": "Gym", "amount": "15", "period": "quarter", "account_id": "card",
+                                         "match": "gym credit"}, headers=H)
+        gid = r.json()["id"]
+        gym = {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}["Gym"]
+        assert gym["period"] == "Quarterly" and gym["amount"] == "$15.00" and gym["form"]["match"] == "gym credit"
+        assert c.post(f"/api/credits/{sid}/delete", headers=H).status_code == 200
+        assert c.get("/api/transactions/plaid/b").json()["credit_choice"] is None
+        names = {x["name"] for g in c.get("/api/credits").json()["groups"] for x in g["items"]}
+        assert "Video credit" not in names and "Gym" in names and gid
+        assert c.post("/api/credits/999/delete", headers=H).status_code == 404
 
 
 def test_card_credit_badges_and_bill_takeover(tmp_path, monkeypatch):
