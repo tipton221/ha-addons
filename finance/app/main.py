@@ -2095,7 +2095,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     "line": (f"{money(c['used'])} of {money(c['this_amount'])} · "
                              + ("used" if c["left"] <= 0 else f"ends {shortdate(c['end'].isoformat())}")),
                     "period": PERIOD_LABELS.get(c["period"], c["period"]),
-                    "form": {"amount": c["amount"], "match": c["match"], "manual": bool(c["manual"])}}
+                    "account": labels.get(c["account_id"] or "", "Any card"),
+                    "form": {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"])}}
         groups: dict[str, list] = {}
         for c in sorted(items, key=lambda c: (c["left"] <= 0, not (c in card_credits.soon(items)), c["days_left"], c["sort"])):
             if not c["hidden"]:
@@ -2105,6 +2106,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "groups": [{"account": labels.get(k, "Any card"), "items": v} for k, v in groups.items()],
             "hidden": [one(c) for c in items if c["hidden"]],
             "soon": credits_soon_json(items),
+            # What the shown credits are worth a month, for the Bills tab's Card credits card.
+            "monthly": (f"≈ {money(sum(c['amount'] / card_credits.PERIOD_MONTHS.get(c['period'], 1) for c in shown))} a month"
+                        if (shown := [c for c in items if not c["hidden"]]) else None),
         }
 
     @app.post("/api/credits/import")
@@ -2139,13 +2143,18 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/credits/{credit_id}")
     async def credit_edit(credit_id: int, request: Request):
-        """Hide or show a credit, change its amount or match words, or mark this period used."""
+        """Rename, hide, or show a credit, change its amount or match words, or mark this period used."""
         body = await request.json()
         items = {c["id"]: c for c in card_credits.status(db, today())}
         c = items.get(credit_id)
         if not c:
             raise HTTPException(404, "Credit not found")
         with db.connect() as conn:
+            if "name" in body:
+                name = str(body["name"] or "").strip()[:60]
+                if not name:
+                    raise HTTPException(400, "Enter a name")
+                conn.execute("UPDATE credits SET name=? WHERE id=?", (name, credit_id))
             if "hidden" in body:
                 conn.execute("UPDATE credits SET hidden=? WHERE id=?", (1 if body["hidden"] else 0, credit_id))
             if "amount" in body:
