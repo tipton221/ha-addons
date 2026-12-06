@@ -1,11 +1,13 @@
 """Card credits: statement credits a card gives each period (a monthly streaming credit, a
 quarterly store credit), how much of each is used this period, and reminders before one lapses.
 
-Money in counts toward a credit when it's assigned to it in the transaction editor, or (unless
-assigned elsewhere) when it's on the credit's card and either tagged to the credit's income bill
-or its description contains every word of the credit's match text. Credits often post a few days
-after the purchase, so one dated in the first few days of a period counts for the period before
-when that one still had room. A credit marked used by hand counts in full for that period.
+Each money in counts toward at most one credit. The strongest reason wins: assigned to it in the
+transaction editor; tagged to the credit's income bill; on the credit's card with a merchant it
+took over from a deleted income bill and a matching amount; or on the credit's card with every
+word of the credit's match text and no more than the credit's amount (plus room for tax). Credits
+often post a few days after the purchase, so one dated in the first few days of a period counts
+for the period before when that one still had room. A credit marked used by hand counts in full
+for that period.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import calendar
 from collections import defaultdict
 from datetime import date, timedelta
 
-from .bills import normalize
+from .bills import amount_matches, has_key, normalize
 from .db import Database
 
 PERIODS = ("month", "quarter", "half", "year")
@@ -39,39 +41,79 @@ def amount_for(c: dict, start: date) -> float:
     return c["amount"]
 
 
-def _counts(c: dict, t: dict) -> bool:
+WORDS_SLACK = 0.15     # a credit found by its words may be up to 15% (or $1) over its amount, for tax
+
+
+def _strength(c: dict, t: dict) -> int:
+    """How surely money in t is credit c: 4 assigned by hand, 3 its income bill, 2 a merchant and
+    amount taken over from a deleted bill, 1 its words, 0 not this credit."""
     if t["credit_id"] is not None:
-        return t["credit_id"] == c["id"]
+        return 4 if t["credit_id"] == c["id"] else 0
     if c["account_id"] and t["account_id"] != c["account_id"]:
-        return False
+        return 0
     if c["bill_id"] and t.get("bill_id_resolved") == c["bill_id"]:
-        return True
+        return 3
+    got = -t["amount"]
+    keys = tuple(k for k in (c.get("keys") or "").split("\n") if k)
+    if keys and has_key({"keys": keys}, normalize(t["merchant"] or t["name"] or "")) and amount_matches(
+            {"amount": c.get("key_amount") or c["amount"]}, got):
+        return 2
     words = normalize(c["match"] or "").split()
     have = set(normalize(f"{t['merchant'] or ''} {t['name'] or ''}").split())
-    return bool(words) and set(words) <= have
+    top = max(c["amount"], c.get("december_amount") or 0)
+    if words and set(words) <= have and got <= max(top + 1, top * (1 + WORDS_SLACK)):
+        return 1
+    return 0
+
+
+def assign(credits: list[dict], money_in: list[dict]) -> dict[str, int]:
+    """Transaction id to the one credit it counts toward (credits in their display order break ties)."""
+    out = {}
+    for t in money_in:
+        best = max(((_strength(c, t), -i, c["id"]) for i, c in enumerate(credits)), default=(0, 0, 0))
+        if best[0]:
+            out[t["id"]] = best[2]
+    return out
+
+
+def _load(db: Database, today: date, resolved_bills: dict[str, int] | None):
+    with db.connect() as conn:
+        credits = [dict(r) for r in conn.execute("SELECT * FROM credits ORDER BY sort, name COLLATE NOCASE")]
+        if not credits:
+            return [], []
+        since = (today - timedelta(days=400)).isoformat()
+        money_in = [dict(r) for r in conn.execute(
+            "SELECT id, account_id, date, name, merchant, amount, credit_id, pending FROM transactions "
+            "WHERE source='plaid' AND amount < 0 AND date >= ? ORDER BY date", (since,))]
+    for t in money_in:
+        t["bill_id_resolved"] = (resolved_bills or {}).get(t["id"])
+    return credits, money_in
+
+
+def badges(db: Database, today: date, resolved_bills: dict[str, int] | None = None) -> tuple[dict[str, str], dict[int, str]]:
+    """Credit names by transaction id (the last 400 days), and every credit's name by id (for money
+    in assigned by hand longer ago)."""
+    credits, money_in = _load(db, today, resolved_bills)
+    names = {c["id"]: c["name"] for c in credits}
+    return {tid: names[cid] for tid, cid in assign(credits, money_in).items()}, names
 
 
 def status(db: Database, today: date, resolved_bills: dict[str, int] | None = None) -> list[dict]:
     """Every credit with this period's amount, used, left, end date, and days left. resolved_bills
     maps transaction ids to their bill tag (for credits tied to an income bill)."""
+    credits, money_in = _load(db, today, resolved_bills)
+    if not credits:
+        return []
     with db.connect() as conn:
-        credits = [dict(r) for r in conn.execute("SELECT * FROM credits ORDER BY sort, name COLLATE NOCASE")]
-        if not credits:
-            return []
-        since = (today - timedelta(days=400)).isoformat()
-        money_in = [dict(r) for r in conn.execute(
-            "SELECT id, account_id, date, name, merchant, amount, credit_id, pending FROM transactions "
-            "WHERE source='plaid' AND amount < 0 AND date >= ? ORDER BY date", (since,))]
         marks = {(r["credit_id"], r["period_start"]) for r in conn.execute("SELECT * FROM credit_marks")}
-    for t in money_in:
-        t["bill_id_resolved"] = (resolved_bills or {}).get(t["id"])
+    owner = assign(credits, money_in)
     out = []
     for c in credits:
         start, end = bounds(c["period"], today)
         used: dict[date, float] = defaultdict(float)
         hits = []
         for t in money_in:
-            if not _counts(c, t):
+            if owner.get(t["id"]) != c["id"]:
                 continue
             d = date.fromisoformat(t["date"])
             p, _ = bounds(c["period"], d)
@@ -93,3 +135,21 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
 def soon(items: list[dict]) -> list[dict]:
     """Shown credits with money left that end within the reminder window."""
     return [c for c in items if not c["hidden"] and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
+
+
+def takeover_target(credits: list[dict], bill: dict, rows: list[dict]) -> dict | None:
+    """The credit an income bill being deleted stands for: the one tied to it, else the one its
+    money in already counts toward, else the only credit on the same card sharing a word of its
+    name. None when that isn't exactly one credit."""
+    tied = [c for c in credits if c["bill_id"] == bill["id"]]
+    if len(tied) == 1:
+        return tied[0]
+    owner = assign(credits, [{**t, "bill_id_resolved": None} for t in rows])
+    landed = {owner[t["id"]] for t in rows if t["id"] in owner}
+    if len(landed) == 1:
+        return next(c for c in credits if c["id"] in landed)
+    cards = {t["account_id"] for t in rows} | ({bill["account_id"]} if bill.get("account_id") else set())
+    words = set(normalize(bill["name"]).split()) - {"credit", "credits", "card", "monthly"}
+    near = [c for c in credits if (not c["account_id"] or c["account_id"] in cards)
+            and words & set(normalize(c["name"]).split())]
+    return near[0] if len(near) == 1 else None

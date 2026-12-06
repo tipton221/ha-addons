@@ -297,11 +297,11 @@ class Database:
 
     @staticmethod
     def _revision_triggers(conn: sqlite3.Connection) -> None:
-        """A counter that goes up whenever transactions, bills, or merchant rules change, so
+        """A counter that goes up whenever transactions, bills, merchant rules, or card credits change, so
         computed results (bill schedules) can be reused until something they depend on changes."""
         conn.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL)")
         conn.execute("INSERT OR IGNORE INTO revision VALUES (1, 0)")
-        for table in ("transactions", "bills", "merchant_rules"):
+        for table in ("transactions", "bills", "merchant_rules", "credits"):
             for event in ("INSERT", "UPDATE", "DELETE"):
                 conn.execute(f"CREATE TRIGGER IF NOT EXISTS rev_{table}_{event.lower()} AFTER {event} ON {table} "
                              "BEGIN UPDATE revision SET n = n + 1 WHERE id = 1; END")
@@ -360,6 +360,10 @@ class Database:
                 ("archived_on", "TEXT"),                    # set when archived: tags charges up to this date only
                 ("window_months", "INTEGER"),               # paid any time up to N months before the due date
                 ("price_ignored", "REAL"),                  # a new price the user chose to ignore
+            ],
+            "credits": [
+                ("keys", "TEXT NOT NULL DEFAULT ''"),       # merchants taken over from a deleted income bill (one per line)
+                ("key_amount", "REAL"),                     # that bill's amount, matched with its tolerance
             ],
         }
         for table, cols in wanted.items():

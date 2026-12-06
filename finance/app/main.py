@@ -157,16 +157,35 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             log.exception("Push notification failed")
         return results
 
-    def credit_status() -> list[dict]:
-        """Card credits this period. Money in tagged to an income bill counts for a credit tied to it."""
+    def credit_bill_tags() -> dict[str, int]:
+        """Income bill tags of money in, needed only while a credit is tied to an income bill."""
         with db.connect() as conn:
             tied = conn.execute("SELECT 1 FROM credits WHERE bill_id IS NOT NULL LIMIT 1").fetchone()
-        bills_by_txn = {}
-        if tied:
-            since = (today() - timedelta(days=400)).isoformat()
-            rows = resolve(db, list_transactions(db, where="t.amount < 0 AND t.date >= ?", params=(since,), limit=0))
-            bills_by_txn = {t["id"]: t["bill"]["id"] for t in rows if t.get("bill")}
-        return card_credits.status(db, today(), bills_by_txn)
+        if not tied:
+            return {}
+        since = (today() - timedelta(days=400)).isoformat()
+        rows = resolve(db, list_transactions(db, where="t.amount < 0 AND t.date >= ?", params=(since,), limit=0))
+        return {t["id"]: t["bill"]["id"] for t in rows if t.get("bill")}
+
+    def credit_status() -> list[dict]:
+        """Card credits this period. Money in tagged to an income bill counts for a credit tied to it."""
+        return card_credits.status(db, today(), credit_bill_tags())
+
+    badge_cache: dict = {}
+
+    def credit_badges() -> tuple[dict[str, str], dict[int, str]]:
+        """Which card credit each money in counts toward, reused until the data changes."""
+        key = (db.revision(), today())
+        if key not in badge_cache:
+            badge_cache.clear()
+            badge_cache[key] = card_credits.badges(db, today(), credit_bill_tags())
+        return badge_cache[key]
+
+    def credit_badge(t: dict) -> str | None:
+        if t.get("source", "plaid") != "plaid" or t["amount"] >= 0 or t.get("credit_id") == 0:
+            return None
+        by_txn, names = credit_badges()
+        return by_txn.get(t["id"]) or names.get(t.get("credit_id"))
 
     def credits_soon_json(items: list[dict]) -> dict | None:
         soon = card_credits.soon(items)
@@ -624,6 +643,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "change": None if tip or not t["change"] else f"{'+' if t['change'] > 0 else ''}{money(t['change'])} since pending",
             "transfer": f"{'To' if t['transfer']['out'] else 'From'} {t['transfer']['account']}" if t["transfer"] else None,
             "bill": {"id": bill["id"], "name": bill["name"], "color": hex_color(bill.get("color"), "purple")} if bill else None,
+            "credit": credit_badge(t),  # the card credit this money in counts toward
             "account": t["account_label"], "date": t["date"],
             "date_label": shortdate(t["date"]) if dated else None,
             "note": t["note"] or None,
@@ -1555,13 +1575,40 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/bills/{bill_id}/delete")
     async def delete_bill(bill_id: int):
+        took = credit_takeover(bill_id)
         with db.connect() as conn:
             row = conn.execute("SELECT match, source FROM bills WHERE id=?", (bill_id,)).fetchone()
             if row and row["source"] == "detected":
                 conn.execute("INSERT OR IGNORE INTO bills_dismissed VALUES (?)", (row["match"],))
             conn.execute("DELETE FROM bills WHERE id=?", (bill_id,))
             conn.execute("UPDATE transactions SET bill_id=NULL WHERE bill_id=?", (bill_id,))
-        return {"ok": True}
+            conn.execute("UPDATE credits SET bill_id=NULL WHERE bill_id=?", (bill_id,))
+        return {"ok": True, "credit": took}
+
+    def credit_takeover(bill_id: int) -> str | None:
+        """Before an income bill that stands for a card credit is deleted, the credit takes over: its
+        past money in is assigned to the credit (and marked not a bill), and the credit keeps the bill's merchants and amount
+        to recognize future ones. Returns the credit's name, or None when no single credit fits."""
+        b = next((b for b in bill_status(db, today()) if b["id"] == bill_id), None)
+        if not b or b.get("kind") != "income":
+            return None
+        with db.connect() as conn:
+            credits = [dict(r) for r in conn.execute("SELECT * FROM credits ORDER BY sort, name COLLATE NOCASE")]
+        if not credits:
+            return None
+        rows = [t for t in resolve(db, list_transactions(db, where="t.amount < 0", limit=0))
+                if t.get("source", "plaid") == "plaid" and t.get("bill") and t["bill"]["id"] == bill_id]
+        c = card_credits.takeover_target(credits, b, rows)
+        if not c:
+            return None
+        keys = sorted((set((c.get("keys") or "").split("\n")) | set(b.get("keys") or ())) - {""})
+        with db.connect() as conn:
+            # Marked "not a bill" too, so another income bill from the same merchant doesn't pick them up.
+            conn.executemany("UPDATE transactions SET credit_id=COALESCE(credit_id, ?), bill_id=0 WHERE source='plaid' AND id=?",
+                             [(c["id"], t["id"]) for t in rows])
+            conn.execute("UPDATE credits SET keys=?, key_amount=? WHERE id=?",
+                         ("\n".join(keys), b.get("amount") or c.get("key_amount"), c["id"]))
+        return c["name"]
 
     @app.post("/api/transit")
     async def save_transit(request: Request):
