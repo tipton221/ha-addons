@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.46:
+
+- Add a card credit of your own (`POST /api/credits`: name, card, amount, period, and match words or manual) and remove any credit (`POST /api/credits/{id}/delete`; money in assigned to it goes back to automatic matching).
+
 Version 2.2.45:
 
 - Card credits can be renamed (`name` in `POST /api/credits/{id}`); the new name shows everywhere, including the badge on its money in. `/api/credits` items add `account` (the card) and `form.name`, and the answer adds `monthly`, what the shown credits are worth a month.
