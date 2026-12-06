@@ -298,6 +298,12 @@ class Database:
                 ("bill_id", "INTEGER"),      # NULL: matched by rule; 0: not a bill; >0: this bill
                 ("tip", "REAL"),             # tip entered by hand (part of the amount); NULL: automatic; 0: no tip
                 ("posted_at", "TEXT"),       # when this posted charge replaced its pending one (UTC)
+                ("refund_due", "TEXT"),      # a refund is expected by this date (Pacific)
+                ("refund_id", "TEXT"),       # the refund that came ('manual' when marked received by hand)
+                ("refund_late", "INTEGER"),  # 1 once it went back to the inbox for a refund that didn't come
+            ],
+            "pending_gone": [
+                ("refund_due", "TEXT"),
             ],
             "loans": [
                 ("original", "REAL"),        # amount borrowed, for the paid-off progress bar

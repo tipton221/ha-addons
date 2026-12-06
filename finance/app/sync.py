@@ -62,7 +62,7 @@ ON CONFLICT(source, id) DO UPDATE SET
 
 
 RECHECK_CHANGE = 0.30   # a posted charge this much above its pending amount goes back to the inbox
-CARRIED = "reviewed, note, category_id, name_override, bill_id, tip"
+CARRIED = "reviewed, note, category_id, name_override, bill_id, tip, refund_due"
 MATCH_DAYS_BEFORE = 3   # a posted charge can be dated this many days before its pending one
 MATCH_DAYS_AFTER = 14   # or this many after
 KEEP_GONE_DAYS = 14     # how long a removed pending charge waits to be matched
@@ -77,9 +77,9 @@ def _carry(conn, row, posted_id: str, posted_amount: float, pending_id: str) -> 
     conn.execute(
         "UPDATE transactions SET reviewed = MAX(reviewed, ?), note = COALESCE(note, ?), "
         "category_id = COALESCE(category_id, ?), name_override = COALESCE(name_override, ?), "
-        "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), pending_amount = ?, "
+        "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), refund_due = COALESCE(refund_due, ?), pending_amount = ?, "
         "pending_id = COALESCE(pending_id, ?), posted_at = COALESCE(posted_at, ?) WHERE source='plaid' AND id=?",
-        (reviewed, row["note"], row["category_id"], row["name_override"], row["bill_id"], row["tip"],
+        (reviewed, row["note"], row["category_id"], row["name_override"], row["bill_id"], row["tip"], row["refund_due"],
          row["amount"] if abs(row["amount"] - posted_amount) >= 0.005 else None, pending_id,
          datetime.now(timezone.utc).isoformat(timespec="seconds"), posted_id))
     _carry_rule(conn, row, posted_id)

@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.42:
+
+- Expected refunds: mark a charge with `refund_days` (default 14) in the transaction editor. Each sync looks for the refund (money in on the same account, on or after the charge, no larger than it, from a merchant sharing a word, not already counted for another charge). If the date passes without one, the charge goes back to To review once, and its row says "Refund not received by ...". `refund_received` marks it received by hand. The mark carries over when the charge posts. Rows and details carry a `refund` line.
+
 Version 2.2.41:
 
 - Bill price changes: a fixed bill whose own charge (its merchant, within 50% of the amount, dated within a week of when it was next due) came at a different price shows `price_change` in `/api/bills`, and a notification says so once per new price. `POST /api/bills/{id}/price` with `update` makes it the bill's amount (past charges are tagged to the bill by hand first, so they keep the tag) or with `ignore` stops offering that price.

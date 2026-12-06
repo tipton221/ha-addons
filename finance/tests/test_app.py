@@ -2695,3 +2695,50 @@ def test_bill_price_change_update_and_ignore(tmp_path, monkeypatch):
         assert c.post(f"/api/bills/{sid}/price", json={"action": "ignore"}, headers=H).status_code == 200
         b = next(x for x in c.get("/api/bills").json()["bills"] if x["id"] == sid)
         assert b["price_change"] is None and b["form"]["amount"] == 18.0
+
+
+def test_expected_refund_found_late_and_by_hand(tmp_path, monkeypatch):
+    """A charge marked as expecting a refund: a matching credit closes it; with none by the date it
+    goes back to To review once, saying why; a refund can be marked received by hand; and the mark
+    survives the charge posting."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from app.refunds import check_refunds
+    today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    day = lambda n: (today - timedelta(days=n)).isoformat()
+    rows = [("c1", "card", day(20), "PINE OUTFITTERS", "Pine Outfitters", 80.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("c2", "card", day(20), "LAKE SHOES", "Lake Shoes", 60.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("x1", "card", day(25), "PINE OUTFITTERS", "Pine Outfitters", -80.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("r1", "card", day(3), "PINE OUTFITTERS RETURN", "Pine Outfitters", -80.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("o1", "card", day(3), "CARD STATEMENT CREDIT", None, -60.0, 0, "GENERAL_MERCHANDISE", "X", 1)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        assert c.get("/api/transactions/plaid/c1").json()["refund"]["default_days"] == 14
+        for tid in ("c1", "c2"):
+            assert c.post(f"/api/transactions/plaid/{tid}", json={"refund_days": 14, "scope": "this"}, headers=H).status_code == 200
+        assert c.get("/api/transactions/plaid/c1").json()["refund"]["line"].startswith("Refund expected by ")
+        with db.connect() as conn:
+            conn.execute("UPDATE transactions SET refund_due=? WHERE id='c2'", (day(1),))
+        assert check_refunds(db, today) == {"found": 1, "late": 1}
+        assert check_refunds(db, today) == {"found": 0, "late": 0}  # back to the inbox only once
+        with db.connect() as conn:
+            r = {x["id"]: dict(x) for x in conn.execute("SELECT * FROM transactions")}
+        assert r["c1"]["refund_id"] == "r1"  # not the older credit, not another merchant's
+        assert r["c2"]["reviewed"] == 0 and r["c2"]["refund_late"] == 1
+        d = c.get("/api/transactions/plaid/c2").json()
+        assert d["refund"]["line"].startswith("Refund not received by ")
+        assert c.post("/api/transactions/plaid/c2", json={"refund_received": True, "scope": "this"}, headers=H).status_code == 200
+        assert c.get("/api/transactions/plaid/c2").json()["refund"]["line"] == "Refund received"
+        assert c.get("/api/transactions/plaid/r1").json()["refund"] is None  # money in: nothing to expect
+    # Marked while pending, kept when it posts.
+    db2 = Database(tmp_path / "g.db")
+    seed_item(db2)
+    plaid = FakePlaid([page(added=[txn("p1", 40.0, pending=True)], cursor="c1")])
+    asyncio.run(sync_all(db2, plaid))
+    with db2.connect() as conn:
+        conn.execute("UPDATE transactions SET refund_due='2099-01-01' WHERE id='p1'")
+    plaid.pages = [page(added=[txn("t1", 40.0)], removed=["p1"], cursor="c2")]  # no link: matched later
+    asyncio.run(sync_all(db2, plaid))
+    with db2.connect() as conn:
+        assert conn.execute("SELECT refund_due FROM transactions WHERE id='t1'").fetchone()[0] == "2099-01-01"
