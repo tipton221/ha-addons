@@ -226,6 +226,29 @@ CREATE TABLE IF NOT EXISTS manual_balances (
     PRIMARY KEY (account_id, day)
 );
 
+-- Card credits (statement credits a card gives each month, quarter, half year, or year).
+CREATE TABLE IF NOT EXISTS credits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL,
+    account_id      TEXT,                   -- the card it's on; NULL: any account
+    amount          REAL NOT NULL,          -- per period
+    december_amount REAL,                   -- a different amount in December, if any
+    period          TEXT NOT NULL DEFAULT 'month',  -- month, quarter, half, or year
+    match           TEXT NOT NULL DEFAULT '',       -- words a credit's description must all contain
+    bill_id         INTEGER,                -- money in tagged to this income bill counts too
+    manual          INTEGER NOT NULL DEFAULT 0,     -- never shows on the card (marked used by hand)
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    sort            INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- A credit marked used by hand for one period.
+CREATE TABLE IF NOT EXISTS credit_marks (
+    credit_id       INTEGER NOT NULL REFERENCES credits(id) ON DELETE CASCADE,
+    period_start    TEXT NOT NULL,
+    PRIMARY KEY (credit_id, period_start)
+);
+
 -- Pending charges already merged into their posted charge (Plaid linked them, or matched by hand)
 -- while Plaid still lists them as pending: kept so a later sync doesn't bring them back.
 CREATE TABLE IF NOT EXISTS pending_merged (
@@ -301,6 +324,7 @@ class Database:
                 ("refund_due", "TEXT"),      # a refund is expected by this date (Pacific)
                 ("refund_id", "TEXT"),       # the refund that came ('manual' when marked received by hand)
                 ("refund_late", "INTEGER"),  # 1 once it went back to the inbox for a refund that didn't come
+                ("credit_id", "INTEGER"),    # NULL: matched by rule; 0: not a card credit; >0: this credit
             ],
             "pending_gone": [
                 ("refund_due", "TEXT"),

@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.43:
+
+- Card credits (`finance/app/credits.py`): statement credits a card gives each month, quarter, half year, or year. Money in counts toward one when assigned to it in the transaction editor, or when it's on the credit's card and tagged to the credit's income bill or contains every word of its match text. A credit dated in the first 3 days of a period counts for the period before if that one had room (credits post after the purchase). Credits can be marked used by hand (for ones that never show on the card), hidden, or given a new amount. `GET /api/credits`, `POST /api/credits/import` (a starting list, sent once by the app), `POST /api/credits/{id}`; `credits_soon` in `/api/inbox`. One daytime notification lists credits with money left that end within 5 days, each once per period.
+
 Version 2.2.42:
 
 - Expected refunds: mark a charge with `refund_days` (default 14) in the transaction editor. Each sync looks for the refund (money in on the same account, on or after the charge, no larger than it, from a merchant sharing a word, not already counted for another charge). If the date passes without one, the charge goes back to To review once, and its row says "Refund not received by ...". `refund_received` marks it received by hand. The mark carries over when the charge posts. Rows and details carry a `refund` line.

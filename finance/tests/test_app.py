@@ -2742,3 +2742,69 @@ def test_expected_refund_found_late_and_by_hand(tmp_path, monkeypatch):
     asyncio.run(sync_all(db2, plaid))
     with db2.connect() as conn:
         assert conn.execute("SELECT refund_due FROM transactions WHERE id='t1'").fetchone()[0] == "2099-01-01"
+
+
+def test_card_credit_periods_and_matching(tmp_path):
+    from datetime import date
+    from app import credits as cc
+    assert cc.bounds("quarter", date(2026, 11, 5)) == (date(2026, 10, 1), date(2026, 12, 31))
+    assert cc.bounds("half", date(2026, 3, 1)) == (date(2026, 1, 1), date(2026, 6, 30))
+    db = Database(tmp_path / "f.db")
+    seed(db, [
+        ("a", "card", "2026-12-08", "STREAM CREDIT", None, -15.0, 0, None, None, 1),     # this month
+        ("b", "card", "2026-12-02", "STREAM CREDIT", None, -20.0, 0, None, None, 1),     # posted late for November
+        ("c", "other", "2026-12-05", "STREAM CREDIT", None, -20.0, 0, None, None, 1),    # another card
+        ("d", "card", "2026-12-06", "STREAMING SHOP", None, -9.0, 0, None, None, 1),     # a refund, not a credit
+        ("e", "card", "2026-11-20", "MARKET CREDIT", None, -30.0, 0, None, None, 1),     # quarterly, by hand below
+        ("f", "card", "2026-12-07", "RIDE APP", None, -12.0, 0, None, None, 1),          # tied through a bill tag
+    ], accounts=[("card", "Card A", "credit", 0, None), ("other", "Card B", "credit", 0, None)])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO credits (name, account_id, amount, december_amount, period, match) "
+                     "VALUES ('Streaming', 'card', 20, 35, 'month', 'stream credit')")
+        conn.execute("INSERT INTO credits (name, account_id, amount, period, match) VALUES ('Market', 'card', 50, 'quarter', '')")
+        conn.execute("INSERT INTO credits (name, account_id, amount, period, bill_id) VALUES ('Ride', 'card', 10, 'month', 7)")
+        conn.execute("UPDATE transactions SET credit_id=2 WHERE id='e'")
+    got = {c["name"]: c for c in cc.status(db, date(2026, 12, 10), {"f": 7})}
+    s = got["Streaming"]
+    assert (s["this_amount"], s["used"], s["left"], s["days_left"]) == (35, 15.0, 20.0, 21)
+    assert got["Market"]["used"] == 30.0 and got["Market"]["left"] == 20.0
+    assert got["Ride"]["used"] == 10.0 and got["Ride"]["left"] == 0  # 12 posted, capped at the credit
+    assert [c["name"] for c in cc.soon(list(got.values()))] == []
+    assert {c["name"] for c in cc.soon(cc.status(db, date(2026, 12, 27), {"f": 7}))} == {"Streaming", "Market"}
+
+
+def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    db, app = client_with(tmp_path, monkeypatch, [
+        ("a", "card", today.isoformat(), "STREAM CREDIT", None, -5.0, 0, None, None, 1),
+        ("b", "card", today.isoformat(), "CORNER SHOP", "Corner Shop", -3.0, 0, None, None, 1)],
+        [("card", "Card A", "credit", 0, None)])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        assert c.get("/api/credits").json()["imported"] is False
+        items = [{"name": "Streaming", "account_id": "card", "amount": 20, "period": "month", "match": "stream credit"},
+                 {"name": "Rides", "account_id": "card", "amount": 15, "period": "month", "manual": True},
+                 {"name": "Bad", "amount": "x"}]
+        assert c.post("/api/credits/import", json={"items": items}, headers=H).json() == {"added": 2}
+        assert c.post("/api/credits/import", json={"items": items}, headers=H).json() == {"added": 0}
+        d = c.get("/api/credits").json()
+        assert d["imported"] and d["groups"][0]["account"] == "Card A"
+        rows = {x["name"]: x for x in d["groups"][0]["items"]}
+        assert rows["Streaming"]["used"] == "$5.00" and rows["Streaming"]["fraction"] == 0.25
+        rid = rows["Rides"]["id"]
+        assert c.post(f"/api/credits/{rid}", json={"marked": True}, headers=H).status_code == 200
+        assert {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}["Rides"]["done"] is True
+        sid = rows["Streaming"]["id"]
+        assert c.post(f"/api/credits/{sid}", json={"hidden": True}, headers=H).status_code == 200
+        d = c.get("/api/credits").json()
+        assert [x["name"] for x in d["hidden"]] == ["Streaming"]
+        # Money in can be assigned to a credit by hand in the editor.
+        t = c.get("/api/transactions/plaid/b").json()
+        assert [x["name"] for x in t["credit_choices"]] == ["Rides"] and t["credit_choice"] is None
+        c.post(f"/api/credits/{sid}", json={"hidden": False}, headers=H)
+        assert c.post("/api/transactions/plaid/b", json={"credit_id": sid, "scope": "this"}, headers=H).status_code == 200
+        rows = {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}
+        assert rows["Streaming"]["used"] == "$8.00"
+        assert "credits_soon" in c.get("/api/inbox").json()
