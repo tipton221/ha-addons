@@ -2088,6 +2088,19 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         labels = {a["account_id"]: a["label"] for a in plaid_accounts()}
         def one(c):
             soon_ = c in card_credits.soon(items)
+            form = {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"]),
+                    "amount_varies": bool(c.get("amount_varies")), "date_varies": bool(c.get("date_varies"))}
+            if c["varies"]:  # nothing to use up: what came in this period and this year
+                per = "month" if c.get("date_varies") else c["period"]
+                line = f"{money(c['year_total'])} this year"
+                if per != "year":
+                    line = f"{money(c['used'])} this {'half year' if per == 'half' else per} · " + line
+                return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["used"]),
+                        "fraction": 0, "left": "", "done": False, "soon": False, "marked": False,
+                        "manual": bool(c["manual"]), "hidden": bool(c["hidden"]), "varies": True, "line": line,
+                        "period": "Date varies" if c.get("date_varies") else
+                                  PERIOD_LABELS.get(c["period"], c["period"]) + " · amount varies",
+                        "account": labels.get(c["account_id"] or "", "Any card"), "form": form}
             return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["this_amount"]),
                     "fraction": round(c["used"] / c["this_amount"], 3) if c["this_amount"] else 0,
                     "left": money(c["left"]), "done": c["left"] <= 0, "soon": soon_, "marked": c["marked"],
@@ -2095,10 +2108,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     "line": (f"{money(c['used'])} of {money(c['this_amount'])} · "
                              + ("used" if c["left"] <= 0 else f"ends {shortdate(c['end'].isoformat())}")),
                     "period": PERIOD_LABELS.get(c["period"], c["period"]),
-                    "account": labels.get(c["account_id"] or "", "Any card"),
-                    "form": {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"])}}
+                    "account": labels.get(c["account_id"] or "", "Any card"), "varies": False, "form": form}
         groups: dict[str, list] = {}
-        for c in sorted(items, key=lambda c: (c["left"] <= 0, not (c in card_credits.soon(items)), c["days_left"], c["sort"])):
+        for c in sorted(items, key=lambda c: (c["left"] <= 0 and not c["varies"], not (c in card_credits.soon(items)),
+                                              c["days_left"], c["sort"])):
             if not c["hidden"]:
                 groups.setdefault(c["account_id"] or "", []).append(one(c))
         return {
@@ -2108,24 +2121,26 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "soon": credits_soon_json(items),
             # What the shown credits are worth a month, for the Bills tab's Card credits card.
             "monthly": (f"≈ {money(sum(c['amount'] / card_credits.PERIOD_MONTHS.get(c['period'], 1) for c in shown))} a month"
-                        if (shown := [c for c in items if not c["hidden"]]) else None),
+                        if (shown := [c for c in items if not c["hidden"] and not c["varies"]]) else None),
         }
 
     @app.post("/api/credits")
     async def credit_add(request: Request):
-        """Add a credit of your own: a name, the card, the amount each period, and either the words its
-        description contains or manual (it never shows on the card, so it's marked used by hand)."""
+        """Add a credit of your own: a name, the card, the amount each period (or amount_varies), how
+        often (or date_varies), and either the words its description contains or manual (it never
+        shows on the card, so it's marked used by hand)."""
         body = await request.json()
         name = str(body.get("name") or "").strip()[:60]
         if not name:
             raise HTTPException(400, "Enter a name")
+        amount_varies, date_varies = bool(body.get("amount_varies")), bool(body.get("date_varies"))
         try:
-            amount = round(float(body.get("amount")), 2)
+            amount = 0.0 if amount_varies else round(float(body.get("amount")), 2)
         except (TypeError, ValueError):
             raise HTTPException(400, "Enter the amount as a number")
-        if amount <= 0:
+        if amount <= 0 and not amount_varies:
             raise HTTPException(400, "The amount must be more than zero")
-        period = body.get("period") or "month"
+        period = "month" if date_varies else body.get("period") or "month"
         if period not in card_credits.PERIODS:
             raise HTTPException(400, "Pick how often it repeats")
         acct = body.get("account_id") or None
@@ -2135,8 +2150,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             if acct and not conn.execute("SELECT 1 FROM accounts WHERE source='plaid' AND account_id=?", (acct,)).fetchone():
                 raise HTTPException(400, "Pick a card")
             sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM credits").fetchone()[0]
-            cur = conn.execute("INSERT INTO credits (name, account_id, amount, period, match, manual, sort) "
-                               "VALUES (?, ?, ?, ?, ?, ?, ?)", (name, acct, amount, period, match, 1 if manual else 0, sort))
+            cur = conn.execute("INSERT INTO credits (name, account_id, amount, period, match, manual, sort, amount_varies, "
+                               "date_varies) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               (name, acct, amount, period, match, 1 if manual else 0, sort,
+                                1 if amount_varies else 0, 1 if date_varies else 0))
         db.set_kv("credits_imported", "1")  # so the app doesn't add its starting list on top
         return {"ok": True, "id": cur.lastrowid}
 

@@ -364,6 +364,8 @@ class Database:
             "credits": [
                 ("keys", "TEXT NOT NULL DEFAULT ''"),       # merchants taken over from a deleted income bill (one per line)
                 ("key_amount", "REAL"),                     # that bill's amount, matched with its tolerance
+                ("amount_varies", "INTEGER NOT NULL DEFAULT 0"),  # no set amount: totals what came in
+                ("date_varies", "INTEGER NOT NULL DEFAULT 0"),    # no set period: totals this month and year
             ],
         }
         for table, cols in wanted.items():

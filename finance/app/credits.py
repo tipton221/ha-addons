@@ -8,6 +8,10 @@ word of the credit's match text and no more than the credit's amount (plus room 
 often post a few days after the purchase, so one dated in the first few days of a period counts
 for the period before when that one still had room. A credit marked used by hand counts in full
 for that period.
+
+A credit whose amount or date varies (store offers that come back as statement credits) has
+nothing to use up: it shows what came in this period (this month when the date varies) and this
+year, never sends reminders, and matches money in without an amount limit when the amount varies.
 """
 
 from __future__ import annotations
@@ -55,13 +59,13 @@ def _strength(c: dict, t: dict) -> int:
         return 3
     got = -t["amount"]
     keys = tuple(k for k in (c.get("keys") or "").split("\n") if k)
-    if keys and has_key({"keys": keys}, normalize(t["merchant"] or t["name"] or "")) and amount_matches(
-            {"amount": c.get("key_amount") or c["amount"]}, got):
+    if keys and has_key({"keys": keys}, normalize(t["merchant"] or t["name"] or "")) and (c.get("amount_varies") or amount_matches(
+            {"amount": c.get("key_amount") or c["amount"]}, got)):
         return 2
     words = normalize(c["match"] or "").split()
     have = set(normalize(f"{t['merchant'] or ''} {t['name'] or ''}").split())
     top = max(c["amount"], c.get("december_amount") or 0)
-    if words and set(words) <= have and got <= max(top + 1, top * (1 + WORDS_SLACK)):
+    if words and set(words) <= have and (c.get("amount_varies") or got <= max(top + 1, top * (1 + WORDS_SLACK))):
         return 1
     return 0
 
@@ -109,6 +113,9 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
     owner = assign(credits, money_in)
     out = []
     for c in credits:
+        if c.get("amount_varies") or c.get("date_varies"):
+            out.append(_varies(c, today, [t for t in money_in if owner.get(t["id"]) == c["id"]]))
+            continue
         start, end = bounds(c["period"], today)
         used: dict[date, float] = defaultdict(float)
         hits = []
@@ -126,15 +133,26 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
         amount = amount_for(c, start)
         marked = (c["id"], start.isoformat()) in marks
         got = amount if marked else round(min(used[start], amount), 2)
-        out.append({**c, "start": start, "end": end, "this_amount": amount, "used": got,
+        out.append({**c, "varies": False, "start": start, "end": end, "this_amount": amount, "used": got,
                     "left": round(max(0.0, amount - got), 2), "marked": marked,
                     "days_left": (end - today).days, "hits": hits})
     return out
 
 
+def _varies(c: dict, today: date, mine: list[dict]) -> dict:
+    """A credit with nothing to use up: what came in this period (this month when the date varies)
+    and this year."""
+    start, end = bounds("month" if c.get("date_varies") else c["period"], today)
+    year = date(today.year, 1, 1).isoformat()
+    hits = [t for t in mine if start.isoformat() <= t["date"] <= end.isoformat()]
+    return {**c, "varies": True, "start": start, "end": end, "this_amount": 0.0, "marked": False,
+            "used": round(sum(-t["amount"] for t in hits), 2), "left": 0.0, "days_left": (end - today).days,
+            "year_total": round(sum(-t["amount"] for t in mine if t["date"] >= year), 2), "hits": hits}
+
+
 def soon(items: list[dict]) -> list[dict]:
     """Shown credits with money left that end within the reminder window."""
-    return [c for c in items if not c["hidden"] and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
+    return [c for c in items if not c["hidden"] and not c.get("varies") and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
 
 
 def takeover_target(credits: list[dict], bill: dict, rows: list[dict]) -> dict | None:
