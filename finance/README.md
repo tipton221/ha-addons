@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.45:
+
+- Card credits can be renamed (`name` in `POST /api/credits/{id}`); the new name shows everywhere, including the badge on its money in. `/api/credits` items add `account` (the card) and `form.name`, and the answer adds `monthly`, what the shown credits are worth a month.
+
 Version 2.2.44:
 
 - Card credit badges: transaction rows carry `credit`, the name of the card credit a money in counts toward. Each money in counts toward at most one credit, by the strongest reason: assigned in the editor, tagged to the credit's income bill, a merchant and amount taken over from a deleted income bill, or the credit's match words with an amount no more than the credit's (plus 15% or $1 for tax). Money in marked "not a card credit" gets no badge.

@@ -2808,6 +2808,15 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         rows = {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}
         assert rows["Streaming"]["used"] == "$8.00"
         assert "credits_soon" in c.get("/api/inbox").json()
+        # Renaming changes the name everywhere, including the badge on its money in.
+        assert c.post(f"/api/credits/{sid}", json={"name": "  "}, headers=H).status_code == 400
+        assert c.post(f"/api/credits/{sid}", json={"name": "Video credit"}, headers=H).status_code == 200
+        d = c.get("/api/credits").json()
+        assert d["monthly"] == "≈ $35.00 a month"
+        item = {x["name"]: x for x in d["groups"][0]["items"]}["Video credit"]
+        assert item["account"] == "Card A" and item["form"]["name"] == "Video credit"
+        badges = {x["id"]: x["credit"] for g in c.get("/api/inbox").json()["groups"] for x in g["items"]}
+        assert badges["a"] == "Video credit" and badges["b"] == "Video credit"
 
 
 def test_card_credit_badges_and_bill_takeover(tmp_path, monkeypatch):
