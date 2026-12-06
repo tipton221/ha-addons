@@ -41,6 +41,7 @@ from .insights import (KIND_LABELS, KIND_PILLS, KINDS, MANUAL_DEBTS, MANUAL_KIND
                        spending_rows)
 from .ledger import (COLORS, categories, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
+from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all, sync_ynab
 from .ynab_names import apply_ynab_names
 from .webhooks import Verifier
@@ -146,6 +147,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     results["ynab"] = {"error": type(e).__name__}
             if db.get_kv("ynab_names_applied") != "1" and ynab_names_ready():
                 results["ynab_names"] = apply_ynab_names(db)  # once; the Compare page can run it again
+        results["refunds"] = check_refunds(db, today())
         try:
             results["push"] = await notify_after_sync()
             results["price_push"] = await notify_price_changes()
@@ -584,6 +586,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "account": t["account_label"], "date": t["date"],
             "date_label": shortdate(t["date"]) if dated else None,
             "note": t["note"] or None,
+            "refund": refund_line(t, money, shortdate),
             "amount": money(0 - t["amount"]), "inflow": t["amount"] < 0,
         }
 
@@ -721,6 +724,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "merchant_count": len(keys.get(t["merchant_key"], [])),
             "similar": similar_merchants(t["merchant_key"], keys),
             "merchant_rows": merchant_rows(t),
+            "refund": {"due": t.get("refund_due"), "line": refund_line(t, money, shortdate),
+                       "received": bool(t.get("refund_id")), "default_days": REFUND_DAYS} if t["amount"] > 0 else None,
             "posted_matches": posted_matches(t) if t["pending"] else [],
         }
 
@@ -946,6 +951,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             note = str(body["note"] or "").strip()[:500] or None
             with db.connect() as conn:
                 conn.execute("UPDATE transactions SET note=? WHERE source=? AND id=?", (note, source, tid))
+        if "refund_days" in body:  # a number of days from today, or null to stop expecting one
+            days = body["refund_days"]
+            due = None
+            if days is not None:
+                try:
+                    due = (today() + timedelta(days=max(1, min(365, int(days))))).isoformat()
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "Enter the days as a number")
+            with db.connect() as conn:
+                conn.execute("UPDATE transactions SET refund_due=?, refund_id=NULL, refund_late=NULL "
+                             "WHERE source=? AND id=?", (due, source, tid))
+        if body.get("refund_received"):
+            with db.connect() as conn:
+                conn.execute("UPDATE transactions SET refund_id='manual' WHERE source=? AND id=? AND refund_due IS NOT NULL",
+                             (source, tid))
         if keep:
             with db.connect() as conn:
                 for kid, kname, kcat in keep:
