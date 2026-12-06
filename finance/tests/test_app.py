@@ -2651,3 +2651,47 @@ def test_loose_match_does_not_copy_a_rule_to_an_unrelated_merchant(tmp_path):
     asyncio.run(sync_all(db, plaid))
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM merchant_rules WHERE merchant_key='pine bakery'").fetchone()[0] == 0
+
+
+def test_bill_price_change_update_and_ignore(tmp_path, monkeypatch):
+    """A fixed bill charged at a new price near its due date is offered as a price change; an order
+    from the same merchant mid-cycle isn't. Updating keeps past charges tagged; ignoring sticks."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from app.bills import add_months
+    today = datetime.now(ZoneInfo("America/Los_Angeles")).date()
+    last = today - timedelta(days=2)
+    d = lambda months: add_months(last, -months).isoformat()
+    rows = [("s1", "card", d(2), "STREAMPLUS", "StreamPlus", 15.0, 0, "ENTERTAINMENT", "X", 1),
+            ("s2", "card", d(1), "STREAMPLUS", "StreamPlus", 15.0, 0, "ENTERTAINMENT", "X", 1),
+            ("s3", "card", d(0), "STREAMPLUS", "StreamPlus", 18.0, 0, "ENTERTAINMENT", "X", 1),
+            ("m1", "card", d(2), "BULKMART MEMBER", "Bulkmart", 14.99, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("m2", "card", d(1), "BULKMART MEMBER", "Bulkmart", 14.99, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("m3", "card", (add_months(last, -1) + timedelta(days=12)).isoformat(), "BULKMART", "Bulkmart", 12.0, 0,
+             "GENERAL_MERCHANDISE", "X", 1)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence) VALUES ('StreamPlus', 'streamplus', 15, 'monthly')")
+        conn.execute("INSERT INTO bills (name, match, amount, cadence) VALUES ('Bulkmart', 'bulkmart', 14.99, 'monthly')")
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        bills = {b["name"]: b for b in c.get("/api/bills").json()["bills"]}
+        assert bills["Bulkmart"]["price_change"] is None
+        pc = bills["StreamPlus"]["price_change"]
+        assert pc["from"] == "$15.00" and pc["to"] == "$18.00" and pc["up"] is True
+        sid = bills["StreamPlus"]["id"]
+        assert c.post(f"/api/bills/{sid}/price", json={"action": "update"}, headers=H).status_code == 200
+        b = next(x for x in c.get("/api/bills").json()["bills"] if x["id"] == sid)
+        assert b["form"]["amount"] == 18.0 and b["price_change"] is None
+        for tid in ("s1", "s2", "s3"):
+            assert c.get(f"/api/transactions/plaid/{tid}").json()["bill_id"] == sid
+        assert c.post(f"/api/bills/{sid}/price", json={"action": "update"}, headers=H).status_code == 400
+        # A later drop back to 15, ignored, isn't offered again.
+        seed(db, [("s4", "card", today.isoformat(), "STREAMPLUS", "StreamPlus", 15.0, 0, "ENTERTAINMENT", "X", 1)])
+        with db.connect() as conn:
+            conn.execute("UPDATE transactions SET date=? WHERE id='s3'", (add_months(today, -1).isoformat(),))
+        b = next(x for x in c.get("/api/bills").json()["bills"] if x["id"] == sid)
+        assert b["price_change"] and b["price_change"]["to"] == "$15.00"
+        assert c.post(f"/api/bills/{sid}/price", json={"action": "ignore"}, headers=H).status_code == 200
+        b = next(x for x in c.get("/api/bills").json()["bills"] if x["id"] == sid)
+        assert b["price_change"] is None and b["form"]["amount"] == 18.0
