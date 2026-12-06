@@ -2830,6 +2830,21 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         names = {x["name"] for g in c.get("/api/credits").json()["groups"] for x in g["items"]}
         assert "Video credit" not in names and "Gym" in names and gid
         assert c.post("/api/credits/999/delete", headers=H).status_code == 404
+        # A credit whose amount and date vary totals what came in, with no amount limit or reminders.
+        r = c.post("/api/credits", json={"name": "Offers", "amount_varies": True, "date_varies": True,
+                                         "account_id": "card", "match": "offer credit"}, headers=H)
+        assert r.status_code == 200
+        with db.connect() as conn:
+            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, pending, reviewed) VALUES "
+                         "('plaid', 'o1', 'card', ?, 'SHOP OFFER CREDIT', -40.0, 0, 1), "
+                         "('plaid', 'o2', 'card', ?, 'CAFE OFFER CREDIT', -2.5, 0, 1)", (today.isoformat(), today.isoformat()))
+        d = c.get("/api/credits").json()
+        offers = {x["name"]: x for g in d["groups"] for x in g["items"]}["Offers"]
+        assert offers["varies"] and offers["period"] == "Date varies" and offers["amount"] == "$42.50"
+        assert offers["line"].startswith("$42.50 this month · ") and offers["line"].endswith(" this year")
+        assert d["monthly"] == "≈ $20.00 a month"  # Rides and the quarterly Gym credit, not Offers
+        badges = {x["id"]: x["credit"] for g in c.get("/api/inbox").json()["groups"] for x in g["items"]}
+        assert badges["o1"] == "Offers" and badges["o2"] == "Offers"
 
 
 def test_card_credit_badges_and_bill_takeover(tmp_path, monkeypatch):

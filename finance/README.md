@@ -43,6 +43,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.47:
+
+- Card credits whose amount or date varies (`amount_varies`, `date_varies` when adding one): nothing to use up, so they show what came in this period (this month when the date varies) and this year, never send reminders, are left out of the monthly total, and match money in with no amount limit when the amount varies. `/api/credits` items add `varies` and the two flags in `form`.
+
 Version 2.2.46:
 
 - Add a card credit of your own (`POST /api/credits`: name, card, amount, period, and match words or manual) and remove any credit (`POST /api/credits/{id}/delete`; money in assigned to it goes back to automatic matching).
