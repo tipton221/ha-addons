@@ -41,6 +41,7 @@ from .insights import (KIND_LABELS, KIND_PILLS, KINDS, MANUAL_DEBTS, MANUAL_KIND
                        spending_rows)
 from .ledger import (COLORS, categories, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
+from . import credits as card_credits
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all, sync_ynab
 from .ynab_names import apply_ynab_names
@@ -151,9 +152,49 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         try:
             results["push"] = await notify_after_sync()
             results["price_push"] = await notify_price_changes()
+            results["credit_push"] = await notify_credits()
         except Exception:
             log.exception("Push notification failed")
         return results
+
+    def credit_status() -> list[dict]:
+        """Card credits this period. Money in tagged to an income bill counts for a credit tied to it."""
+        with db.connect() as conn:
+            tied = conn.execute("SELECT 1 FROM credits WHERE bill_id IS NOT NULL LIMIT 1").fetchone()
+        bills_by_txn = {}
+        if tied:
+            since = (today() - timedelta(days=400)).isoformat()
+            rows = resolve(db, list_transactions(db, where="t.amount < 0 AND t.date >= ?", params=(since,), limit=0))
+            bills_by_txn = {t["id"]: t["bill"]["id"] for t in rows if t.get("bill")}
+        return card_credits.status(db, today(), bills_by_txn)
+
+    def credits_soon_json(items: list[dict]) -> dict | None:
+        soon = card_credits.soon(items)
+        if not soon:
+            return None
+        total = sum(c["left"] for c in soon)
+        first = min(c["days_left"] for c in soon)
+        when = "today" if first == 0 else "tomorrow" if first == 1 else f"in {first} days"
+        return {"count": len(soon),
+                "text": f"{len(soon)} card credit{'s' if len(soon) > 1 else ''} · {money(total)} left · "
+                        f"{'ends' if len(soon) == 1 else 'first ends'} {when}"}
+
+    async def notify_credits() -> int:
+        """One reminder, in the daytime, listing credits with money left that end within 5 days
+        (each credit once per period). They stay on Insights and in the Inbox until they end."""
+        if not 9 <= datetime.now(PACIFIC).hour < 21:
+            return 0
+        told = set(json.loads(db.get_kv("credit_told") or "[]"))
+        soon = card_credits.soon(credit_status())
+        fresh = [c for c in soon if f"{c['id']}:{c['start'].isoformat()}" not in told]
+        if not fresh:
+            return 0
+        keep = {k for k in told if k.split(":")[1] >= (today() - timedelta(days=400)).isoformat()}
+        db.set_kv("credit_told", json.dumps(sorted(keep | {f"{c['id']}:{c['start'].isoformat()}" for c in fresh})))
+        lines = [f"{c['name']} {money(c['left'])} by {shortdate(c['end'].isoformat())}" for c in fresh]
+        title = "A card credit ends soon" if len(fresh) == 1 else f"{len(fresh)} card credits end soon"
+        return await notify({"title": title, "body": ", ".join(lines) + ".",
+                             "badge": inbox_count() + account_issues(), "url": "/insights"})
 
     async def notify_price_changes() -> int:
         """One notification for bills that newly charged a different price (each price told once).
@@ -633,6 +674,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "account": c["selected"], "pending_only": c["pending_only"], "pending_count": c["pending_count"],
             "groups": groups_json(c["groups"]), "next": c["more"],
             "posted": [txn_json(t, dated=True) for t in just_posted()],
+            "credits_soon": credits_soon_json(credit_status()),
         }
 
     def just_posted() -> list[dict]:
@@ -724,10 +766,17 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "merchant_count": len(keys.get(t["merchant_key"], [])),
             "similar": similar_merchants(t["merchant_key"], keys),
             "merchant_rows": merchant_rows(t),
+            "credit_choices": credit_choices() if t["amount"] < 0 else [],
+            "credit_choice": t.get("credit_id"),
             "refund": {"due": t.get("refund_due"), "line": refund_line(t, money, shortdate),
                        "received": bool(t.get("refund_id")), "default_days": REFUND_DAYS} if t["amount"] > 0 else None,
             "posted_matches": posted_matches(t) if t["pending"] else [],
         }
+
+    def credit_choices() -> list[dict]:
+        with db.connect() as conn:
+            return [{"id": r["id"], "name": r["name"]} for r in conn.execute(
+                "SELECT id, name FROM credits WHERE hidden=0 ORDER BY name COLLATE NOCASE")]
 
     MERCHANT_ROWS_MAX = 300
 
@@ -951,6 +1000,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             note = str(body["note"] or "").strip()[:500] or None
             with db.connect() as conn:
                 conn.execute("UPDATE transactions SET note=? WHERE source=? AND id=?", (note, source, tid))
+        if "credit_id" in body:  # None: automatic; 0: not a card credit; an id: that credit
+            raw = body["credit_id"]
+            cid = None if raw in (None, "", "auto") else int(raw)
+            with db.connect() as conn:
+                if cid and not conn.execute("SELECT 1 FROM credits WHERE id=?", (cid,)).fetchone():
+                    raise HTTPException(400, "Unknown credit")
+                conn.execute("UPDATE transactions SET credit_id=? WHERE source=? AND id=?", (cid, source, tid))
         if "refund_days" in body:  # a number of days from today, or null to stop expecting one
             days = body["refund_days"]
             due = None
@@ -1974,6 +2030,94 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                         "history": [{"day": h["day"], "label": shortdate(h["day"]), "balance": money(h["balance"]),
                                      "flow": f"{money(h['flow'])} in" if h["flow"] else None} for h in (hist or [])[:24]]})
         return out
+
+    PERIOD_LABELS = {"month": "Monthly", "quarter": "Quarterly", "half": "Every half year", "year": "Yearly"}
+
+    @app.get("/api/credits")
+    async def credits_json():
+        """Card credits grouped by card, for the Insights card. Ones ending soon with money left come
+        first; used ones last; hidden ones separately."""
+        items = credit_status()
+        labels = {a["account_id"]: a["label"] for a in plaid_accounts()}
+        def one(c):
+            soon_ = c in card_credits.soon(items)
+            return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["this_amount"]),
+                    "fraction": round(c["used"] / c["this_amount"], 3) if c["this_amount"] else 0,
+                    "left": money(c["left"]), "done": c["left"] <= 0, "soon": soon_, "marked": c["marked"],
+                    "manual": bool(c["manual"]), "hidden": bool(c["hidden"]),
+                    "line": (f"{money(c['used'])} of {money(c['this_amount'])} · "
+                             + ("used" if c["left"] <= 0 else f"ends {shortdate(c['end'].isoformat())}")),
+                    "period": PERIOD_LABELS.get(c["period"], c["period"]),
+                    "form": {"amount": c["amount"], "match": c["match"], "manual": bool(c["manual"])}}
+        groups: dict[str, list] = {}
+        for c in sorted(items, key=lambda c: (c["left"] <= 0, not (c in card_credits.soon(items)), c["days_left"], c["sort"])):
+            if not c["hidden"]:
+                groups.setdefault(c["account_id"] or "", []).append(one(c))
+        return {
+            "imported": db.get_kv("credits_imported") == "1" or bool(items),
+            "groups": [{"account": labels.get(k, "Any card"), "items": v} for k, v in groups.items()],
+            "hidden": [one(c) for c in items if c["hidden"]],
+            "soon": credits_soon_json(items),
+        }
+
+    @app.post("/api/credits/import")
+    async def credits_import(request: Request):
+        """Add a starting list of credits (the app sends it once). Ones already there by name and card
+        are skipped."""
+        body = await request.json()
+        added = 0
+        with db.connect() as conn:
+            have = {(r["name"], r["account_id"]) for r in conn.execute("SELECT name, account_id FROM credits")}
+            bills = {r["id"] for r in conn.execute("SELECT id FROM bills")}
+            for i, it in enumerate(body.get("items") or []):
+                name = str(it.get("name") or "").strip()[:60]
+                period = it.get("period") if it.get("period") in card_credits.PERIODS else "month"
+                try:
+                    amount = round(float(it.get("amount")), 2)
+                except (TypeError, ValueError):
+                    continue
+                acct = it.get("account_id") or None
+                if not name or amount <= 0 or (name, acct) in have:
+                    continue
+                dec = it.get("december_amount")
+                bill = it.get("bill_id") if it.get("bill_id") in bills else None
+                conn.execute("INSERT INTO credits (name, account_id, amount, december_amount, period, match, bill_id, manual, sort) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (name, acct, amount, float(dec) if dec else None, period, str(it.get("match") or "")[:80],
+                              bill, 1 if it.get("manual") else 0, i))
+                have.add((name, acct))
+                added += 1
+        db.set_kv("credits_imported", "1")
+        return {"added": added}
+
+    @app.post("/api/credits/{credit_id}")
+    async def credit_edit(credit_id: int, request: Request):
+        """Hide or show a credit, change its amount or match words, or mark this period used."""
+        body = await request.json()
+        items = {c["id"]: c for c in card_credits.status(db, today())}
+        c = items.get(credit_id)
+        if not c:
+            raise HTTPException(404, "Credit not found")
+        with db.connect() as conn:
+            if "hidden" in body:
+                conn.execute("UPDATE credits SET hidden=? WHERE id=?", (1 if body["hidden"] else 0, credit_id))
+            if "amount" in body:
+                try:
+                    amount = round(float(body["amount"]), 2)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "Enter the amount as a number")
+                if amount <= 0:
+                    raise HTTPException(400, "The amount must be more than zero")
+                conn.execute("UPDATE credits SET amount=? WHERE id=?", (amount, credit_id))
+            if "match" in body:
+                conn.execute("UPDATE credits SET match=? WHERE id=?", (str(body["match"] or "").strip()[:80], credit_id))
+            if "marked" in body:
+                if body["marked"]:
+                    conn.execute("INSERT OR IGNORE INTO credit_marks VALUES (?, ?)", (credit_id, c["start"].isoformat()))
+                else:
+                    conn.execute("DELETE FROM credit_marks WHERE credit_id=? AND period_start=?",
+                                 (credit_id, c["start"].isoformat()))
+        return {"ok": True}
 
     @app.get("/api/insights")
     async def insights_json():
