@@ -15,7 +15,7 @@ It runs a small web app (FastAPI, SQLite) and a bundled `cloudflared` connector 
 | `setup_code` | A random value of at least 12 characters. Needed once, to create the first passkey; clear it afterward |
 | `plaid_env` | `production` (the Trial plan uses production) |
 | `plaid_client_id`, `plaid_secret` | From the Plaid dashboard, Build > Keys |
-| `ynab_token` | YNAB personal access token (YNAB Account Settings > Developer Settings) |
+| `ynab_token` | No longer used: YNAB is not synced since 2.2.57. Leave it empty |
 | `sync_interval_hours` | How often to pull from Plaid (default 4) |
 | `session_days` | How long a passkey sign-in lasts without opening the app (default 30); each day of use starts it over |
 
