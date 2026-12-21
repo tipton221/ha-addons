@@ -242,7 +242,7 @@ CREATE TABLE IF NOT EXISTS credits (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- A credit marked used by hand for one period.
+-- A credit marked used by hand for one period: all of it, or the amount in used (added later).
 CREATE TABLE IF NOT EXISTS credit_marks (
     credit_id       INTEGER NOT NULL REFERENCES credits(id) ON DELETE CASCADE,
     period_start    TEXT NOT NULL,
@@ -366,6 +366,9 @@ class Database:
                 ("key_amount", "REAL"),                     # that bill's amount, matched with its tolerance
                 ("amount_varies", "INTEGER NOT NULL DEFAULT 0"),  # no set amount: totals what came in
                 ("date_varies", "INTEGER NOT NULL DEFAULT 0"),    # no set period: totals this month and year
+            ],
+            "credit_marks": [
+                ("used", "REAL"),            # how much is used so far, entered by hand; NULL: all of it
             ],
         }
         for table, cols in wanted.items():
