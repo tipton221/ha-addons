@@ -200,7 +200,7 @@ def list_transactions(db: Database, *, reviewed: bool | None = None, account: st
         clauses.append(where)
         args += list(params)
     sql = ("SELECT t.rowid AS rid, t.*, a.name AS account_name, a.display_name AS account_display_name, "
-           "a.mask, a.type AS account_type, p.institution FROM transactions t "
+           "a.mask, a.type AS account_type, COALESCE(p.institution, a.bank_name) AS institution FROM transactions t "
            "LEFT JOIN accounts a ON a.account_id = t.account_id "
            "LEFT JOIN plaid_items p ON a.item_id = p.item_id "
            f"WHERE {' AND '.join(clauses)} ORDER BY t.date DESC, t.rowid DESC")

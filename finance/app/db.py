@@ -348,6 +348,7 @@ class Database:
                 ("in_net_worth", "INTEGER NOT NULL DEFAULT 1"),  # 0: left out of Insights net worth
                 ("track_returns", "INTEGER"),  # 1/0: show (or hide) in Investments; NULL: by account type
                 ("contribution_bill", "INTEGER"),  # IRA: recurring bill whose tagged transfers are contributions
+                ("bank_name", "TEXT"),       # the bank's name, kept when its connection is removed
             ],
             "categories": [
                 ("kind", "TEXT"),            # spending, income, saving, debt, or transfer (see insights.py)

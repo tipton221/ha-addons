@@ -574,9 +574,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """Plaid accounts with their full label, short pill label, and visibility (everyday first)."""
         with db.connect() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT a.*, COALESCE(a.display_name, a.name) AS label, p.institution FROM accounts a "
+                "SELECT a.*, COALESCE(a.display_name, a.name) AS label, "
+                "COALESCE(p.institution, a.bank_name) AS institution FROM accounts a "
                 "LEFT JOIN plaid_items p ON a.item_id = p.item_id WHERE a.source='plaid' "
-                "ORDER BY p.institution, a.type, label")]
+                "ORDER BY COALESCE(p.institution, a.bank_name), a.type, label")]
         for a in rows:
             a["pill"] = a.get("short_name") or a["label"]
             a["visibility"] = a.get("visibility") if a.get("visibility") in VISIBILITY else "everyday"
@@ -691,7 +692,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                            f"{'≈ ' if up[-1].get('varies') else ''}{money(up[-1]['amount'])} · {up[-1]['name']}"),
                 "out": f"-{money(c['upcoming_out'])}", "in": f"+{money(c['upcoming_in'])}" if c["upcoming_in"] else None,
             } if up else None,
-            "accounts": [{"id": a["account_id"], "name": a["pill"], "label": a["label"], "visibility": a["visibility"]}
+            "accounts": [{"id": a["account_id"], "name": a["pill"], "label": a["label"], "visibility": a["visibility"],
+                          "type": a.get("type") or ""}
                          for a in c["accounts"] if a["visibility"] != "archived" or a["account_id"] in c["chosen"]],
             "account": c["selected"], "accounts_selected": c["chosen"], "pending_only": c["pending_only"], "pending_count": c["pending_count"],
             "groups": groups_json(c["groups"]), "next": c["more"],
@@ -2625,6 +2627,29 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             )
         await load_accounts(item_id)  # accounts show up right away; transactions follow in the background
         asyncio.create_task(run_sync())
+        return {"ok": True}
+
+    @app.post("/api/plaid/items/{item_id}/remove")
+    async def remove_connection(item_id: str):
+        """Remove a bank connection: Plaid forgets it and nothing syncs from it again. Its transactions
+        stay. Its accounts are archived and left out of net worth, and their balances are set to zero,
+        since a balance that no longer updates would keep counting in what's left through payday."""
+        with db.connect() as conn:
+            row = conn.execute("SELECT access_token, institution FROM plaid_items WHERE item_id=?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Unknown connection")
+        if plaid is not None:
+            try:
+                await plaid.remove_item(row["access_token"])
+            except PlaidError as e:
+                # Already gone at Plaid: finish removing it here. Anything else: keep it, so a
+                # connection Plaid still holds (and bills for) isn't forgotten.
+                if e.error_code not in ("ITEM_NOT_FOUND", "INVALID_ACCESS_TOKEN"):
+                    raise HTTPException(502, f"Plaid: {e}")
+        with db.connect() as conn:
+            conn.execute("UPDATE accounts SET bank_name=?, visibility='archived', in_net_worth=0, "
+                         "current_balance=0, available_balance=0 WHERE item_id=?", (row["institution"], item_id))
+            conn.execute("DELETE FROM plaid_items WHERE item_id=?", (item_id,))
         return {"ok": True}
 
     async def load_accounts(item_id: str) -> None:
