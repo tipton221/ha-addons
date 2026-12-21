@@ -1200,6 +1200,28 @@ def test_new_connection_lists_accounts_right_away_and_can_choose_accounts(tmp_pa
         fake._accounts.append({"account_id": "new2", "name": "Other Card", "mask": "0002", "type": "credit",
                                "balances": {"current": 0}})
         assert c.post("/api/plaid/updated", json={"item_id": "item-1", "selected": 2}, headers=H).json()["added"] == 1
+        # Removing the connection: Plaid is told, the transactions stay, and the accounts are archived,
+        # out of net worth, at a zero balance, still showing the bank's name.
+        removed = []
+
+        async def remove_item(access_token):
+            removed.append(access_token)
+        fake.remove_item = remove_item
+        with db.connect() as conn:
+            conn.execute("UPDATE accounts SET current_balance=75 WHERE account_id='new1'")
+            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, reviewed) "
+                         "VALUES ('plaid','keep1','new1','2026-11-12','Corner Shop',4.0,1)")
+        assert c.post("/api/plaid/items/nope/remove", json={}, headers=H).status_code == 404
+        assert c.post("/api/plaid/items/item-1/remove", json={}, headers=H).status_code == 200
+        assert removed == ["access-1"]
+        d = c.get("/api/accounts").json()
+        assert "item-1" not in {x["id"] for x in d["connections"]}
+        gone = next(a for a in d["accounts"] if a["id"] == "new1")
+        assert gone["visibility"] == "archived" and not gone["in_net_worth"] and gone["warn"] is None
+        assert gone["institution"] == "Acme Bank" and gone["connection"] == "item-1"
+        with db.connect() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM transactions WHERE id='keep1'").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM plaid_items WHERE item_id='item-1'").fetchone()[0] == 0
 
 
 
