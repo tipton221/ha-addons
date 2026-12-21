@@ -1964,6 +1964,15 @@ def test_web_push_encryption_and_messages(tmp_path, monkeypatch):
     m = after_sync_message(db, unreviewed(), [{"item_id": "i1", "institution": "Bank"}], 5)
     assert m["title"] == "Connection needs attention" and "2 new transactions" in m["body"] and m["url"] == "/accounts"
     assert after_sync_message(db, unreviewed(), [{"item_id": "i1", "institution": "Bank"}], 5) is None  # told once
+    # A kind that is switched off sends nothing, and is not replayed when it is switched back on.
+    from app.push import set_kinds
+    set_kinds(db, {"connections": False, "transactions": False})
+    with db.connect() as conn:
+        conn.execute("INSERT INTO transactions (id, source, account_id, date, name, amount, pending, reviewed) "
+                     "VALUES ('quiet1','plaid','card','2026-11-16','Quiet Shop',3.0,0,0)")
+    assert after_sync_message(db, unreviewed(), [{"item_id": "i2", "institution": "Other"}], 5) is None
+    set_kinds(db, {"connections": True, "transactions": True})
+    assert after_sync_message(db, unreviewed(), [{"item_id": "i2", "institution": "Other"}], 5) is None
 
     seen = []
 
@@ -2268,6 +2277,14 @@ def test_inbox_json_matches_the_page(tmp_path, monkeypatch):
         # Filters and the next-page form.
         assert [t["id"] for g in c.get("/api/inbox?account=k1").json()["groups"] for t in g["items"]] == ["t4", "t2"]
         assert [t["id"] for g in c.get("/api/inbox?pending=1").json()["groups"] for t in g["items"]] == ["t4"]
+        # Several accounts at once (the app's account sheet); unknown IDs are dropped.
+        both = c.get("/api/inbox?accounts=k1,c1,nope").json()
+        assert [t["id"] for g in both["groups"] for t in g["items"]] == ["t4", "t2", "t3"]
+        assert both["accounts_selected"] == ["k1", "c1"] and both["account"] is None
+        one = c.get("/api/inbox?accounts=c1").json()
+        assert [t["id"] for g in one["groups"] for t in g["items"]] == ["t3"] and one["pending_count"] == 0
+        assert c.get("/api/inbox?account=k1").json()["accounts_selected"] == ["k1"]
+        assert d["accounts_selected"] == []
         nxt = c.get(f"/api/inbox?before={today.isoformat()}:999999").json()
         assert set(nxt) == {"groups", "next"}
         assert c.get("/api/inbox?before=nope").status_code == 400
@@ -2332,6 +2349,16 @@ def test_accounts_json_for_the_native_app(tmp_path, monkeypatch):
         assert d["ynab"] == ""  # YNAB is no longer synced; with nothing imported there is no line
         assert d["categories"] and d["categories"][0]["color"].startswith("#") and d["kinds"][0]["id"] == "spending"
         assert d["rules"] == [] and d["push_clear_others"] is False and len(d["colors"]) == 10
+        # For the Settings pages: owed is negative, the connection it belongs to, and the net worth switch.
+        assert a["worth"] == "-$40.00" and a["connection"] == "i1" and a["institution"] == "Acme" and a["in_net_worth"]
+        assert c.post("/api/accounts/k1/net-worth", json={"include": False}, headers=H).status_code == 200
+        assert c.get("/api/accounts").json()["accounts"][0]["in_net_worth"] is False
+        # The four notification switches: all on at first, changed one at a time, leaving the rest alone.
+        assert d["notifications"] == {"transactions": True, "connections": True, "credits": True, "prices": True}
+        r = c.post("/api/push/settings", json={"kinds": {"credits": False, "nonsense": False}}, headers=H).json()
+        assert r["kinds"] == {"transactions": True, "connections": True, "credits": False, "prices": True}
+        d = c.get("/api/accounts").json()
+        assert d["notifications"]["credits"] is False and d["push_clear_others"] is False
         page = c.get("/link?link=connect").text  # Plaid alone, for the native sheet: no tab bar
         assert "Bank connection" in page and 'class="tabbar"' not in page
 

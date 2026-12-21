@@ -135,9 +135,30 @@ def money(v: float) -> str:
     return f"${abs(v):,.2f}"
 
 
+KINDS = ("transactions", "connections", "credits", "prices")
+
+
+def kinds(db: Database) -> dict[str, bool]:
+    """Which kinds of notification are on (all four unless turned off). Kept on the server, so a
+    switch applies to every device."""
+    try:
+        saved = json.loads(db.get_kv("push_kinds") or "{}")
+    except ValueError:
+        saved = {}
+    return {k: saved.get(k) is not False for k in KINDS} if isinstance(saved, dict) else dict.fromkeys(KINDS, True)
+
+
+def set_kinds(db: Database, changes: dict) -> dict[str, bool]:
+    now = kinds(db)
+    now.update({k: bool(v) for k, v in changes.items() if k in KINDS})
+    db.set_kv("push_kinds", json.dumps(now))
+    return now
+
+
 def after_sync_message(db: Database, rows: list[dict], issues: list[dict], badge: int) -> dict | None:
     """What to send after a sync: new transactions to review (each told once; a posted charge whose
-    pending version was told isn't told again) and connections that newly need attention."""
+    pending version was told isn't told again) and connections that newly need attention. A kind
+    that is switched off is still recorded as told, so turning it on later doesn't replay old news."""
     with db.connect() as conn:
         told = {r["id"] for r in conn.execute("SELECT id FROM push_told")}
         broken = set(json.loads(db.get_kv("push_broken") or "[]"))
@@ -148,6 +169,11 @@ def after_sync_message(db: Database, rows: list[dict], issues: list[dict], badge
         for t in new:
             conn.execute("INSERT OR IGNORE INTO push_told VALUES (?)", (t["id"],))
     db.set_kv("push_broken", json.dumps(sorted(now_broken)))
+    on = kinds(db)
+    if not on["transactions"]:
+        new = []
+    if not on["connections"]:
+        fresh_issues = []
     if not new and not fresh_issues:
         return None
     if fresh_issues:

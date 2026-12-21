@@ -34,10 +34,10 @@ from .transit import transit_options
 from .investments import PLANS, limits, returns
 from .loans import loans
 from .apns import APNs
-from .push import after_sync_message, send as push_send, vapid_keys
+from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
 from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
 from .compare import compare_all
-from .insights import (KIND_LABELS, KIND_PILLS, KINDS, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
+from .insights import (KIND_LABELS, KIND_PILLS, KINDS, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
                        spending_rows)
 from .ledger import (COLORS, categories, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
@@ -194,7 +194,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def notify_credits() -> int:
         """One reminder, in the daytime, listing credits with money left that end within 5 days
         (each credit once per period). They stay on Insights and in the Inbox until they end."""
-        if not 9 <= datetime.now(PACIFIC).hour < 21:
+        if not 9 <= datetime.now(PACIFIC).hour < 21 or not push_kinds(db)["credits"]:
             return 0
         told = set(json.loads(db.get_kv("credit_told") or "[]"))
         soon = card_credits.soon(credit_status())
@@ -211,6 +211,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def notify_price_changes() -> int:
         """One notification for bills that newly charged a different price (each price told once).
         The change stays on the bill in Bills until it's updated or ignored."""
+        if not push_kinds(db)["prices"]:
+            return 0
         told = set(json.loads(db.get_kv("price_told") or "[]"))
         changes = [b for b in bill_status(db, today()) if b.get("price_change")]
         fresh = [b for b in changes if f"{b['id']}:{b['price_change']['to']:.2f}" not in told]
@@ -552,7 +554,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         Filters live in the page, not the database, so a reload starts from All accounts."""
         return value if value and value in {a["account_id"] for a in plaid_accounts()} else None
 
-    def all_list(account: str | None, before=None, pending: bool = False) -> list[dict]:
+    def account_list(value: str | None) -> list[str]:
+        """Several accounts to narrow the list to (comma separated, from the app), unknown ones dropped."""
+        known = {a["account_id"] for a in plaid_accounts()}
+        return [a for a in dict.fromkeys((value or "").split(",")) if a in known]
+
+    def all_list(account: str | list[str] | None, before=None, pending: bool = False) -> list[dict]:
         """The All transactions list: reviewed transactions, or every pending one when that filter is on."""
         if pending:
             return list_transactions(db, account=account, before=before, limit=PAGE, where="t.pending = 1")
@@ -580,21 +587,23 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     def page_after(rows: list[dict]) -> str | None:
         return f"{rows[-1]['date']}:{rows[-1]['rid']}" if len(rows) == PAGE else None
 
-    def inbox_context(account: str = "", pending: int = 0) -> dict:
-        """Everything the Inbox shows, for the page and for the app's JSON (/api/inbox), so the two agree."""
+    def inbox_context(account: str = "", pending: int = 0, accounts: str = "") -> dict:
+        """Everything the Inbox shows, for the page and for the app's JSON (/api/inbox), so the two agree.
+        The page narrows to one account; the app can narrow to several (accounts)."""
         inbox = resolve(db, list_transactions(db, reviewed=False, limit=300))
         selected = account_filter(account)
+        chosen = account_list(accounts) or ([selected] if selected else [])
         pending_only = bool(pending)
-        rest = resolve(db, all_list(selected, pending=pending_only))
+        rest = resolve(db, all_list(chosen, pending=pending_only))
         cov = coverage(db, schedule(), today())
         with db.connect() as conn:
             attention = conn.execute("SELECT COUNT(*) AS n FROM plaid_items WHERE status != 'ok'").fetchone()["n"]
             pending_count = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid' AND pending=1 "
-                                         + ("AND account_id=?" if selected else ""),
-                                         (selected,) if selected else ()).fetchone()["n"]
+                                         + (f"AND account_id IN ({','.join('?' * len(chosen))})" if chosen else ""),
+                                         tuple(chosen)).fetchone()["n"]
         # Every scheduled bill, furthest out first so the next one sits at the bottom (like YNAB).
         upcoming = sorted((b for b in bill_status(db, today()) if b["active"] and not b["stale"] and not b["archived_on"]
-                           and (not selected or b["account_id"] == selected)),
+                           and (not chosen or b["account_id"] in chosen)),
                           key=lambda b: b["next_due"], reverse=True)
         return {
             "upcoming": upcoming, "colors": COLORS,
@@ -603,7 +612,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "settings": settings, "plaid_ready": plaid is not None, "inbox": inbox, "cov": cov,
             "attention": attention, "last_sync": db.get_kv("last_sync_at"),
             "groups": group_by_date(rest, today()), "more": page_after(rest),
-            "accounts": plaid_accounts(), "selected": selected, "pending_only": pending_only,
+            "accounts": plaid_accounts(), "selected": selected, "chosen": chosen, "pending_only": pending_only,
             "pending_count": pending_count,
         }
 
@@ -646,9 +655,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return [{"label": label, "items": [txn_json(t) for t in items]} for label, items in groups]
 
     @app.get("/api/inbox")
-    async def inbox_json(account: str = "", pending: int = 0, before: str = ""):
+    async def inbox_json(account: str = "", pending: int = 0, before: str = "", accounts: str = ""):
         """The Inbox for the native app. With before (the next cursor from a previous answer), just the
-        next page of All transactions; the app joins a day split across two pages."""
+        next page of All transactions; the app joins a day split across two pages. accounts narrows
+        the list to several accounts (IDs separated by commas); account is the older, single form."""
         if before:
             try:
                 d, rid = before.split(":")
@@ -656,9 +666,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 int(rid)
             except ValueError:
                 raise HTTPException(400, "Bad cursor")
-            rows = resolve(db, all_list(account_filter(account), before=(d, rid), pending=bool(pending)))
+            rows = resolve(db, all_list(account_list(accounts) or account_filter(account), before=(d, rid),
+                                        pending=bool(pending)))
             return {"groups": groups_json(group_by_date(rows, today())), "next": page_after(rows)}
-        c = inbox_context(account, pending)
+        c = inbox_context(account, pending, accounts)
         cov, up = c["cov"], c["upcoming"]
         waiting = [t for t in cov["transit"] if not t["late"]]
         synced = c["last_sync"]
@@ -681,8 +692,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "out": f"-{money(c['upcoming_out'])}", "in": f"+{money(c['upcoming_in'])}" if c["upcoming_in"] else None,
             } if up else None,
             "accounts": [{"id": a["account_id"], "name": a["pill"], "label": a["label"], "visibility": a["visibility"]}
-                         for a in c["accounts"] if a["visibility"] != "archived" or a["account_id"] == c["selected"]],
-            "account": c["selected"], "pending_only": c["pending_only"], "pending_count": c["pending_count"],
+                         for a in c["accounts"] if a["visibility"] != "archived" or a["account_id"] in c["chosen"]],
+            "account": c["selected"], "accounts_selected": c["chosen"], "pending_only": c["pending_only"], "pending_count": c["pending_count"],
             "groups": groups_json(c["groups"]), "next": c["more"],
             "posted": [txn_json(t, dated=True) for t in just_posted()],
             "credits_soon": credits_soon_json(credit_status()),
@@ -1122,6 +1133,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "id": a["account_id"], "label": a["label"], "name": a["name"], "title": a.get("display_name") or "",
                 "short": a.get("short_name") or "", "visibility": a["visibility"],
                 "subtitle": " · ".join(p for p in parts if p), "balance": money(a.get("current_balance")),
+                # What the Settings pages show: owed is negative, as in net worth (a card's credit balance is positive).
+                "worth": money((0 - a["current_balance"] if is_liability(a) else a["current_balance"]) + 0.0)
+                         if a.get("current_balance") is not None else None,
+                "connection": a.get("item_id"), "institution": a.get("institution") or "",
+                "kind": (a.get("subtype") or a.get("type") or "").capitalize(),
+                "in_net_worth": a.get("in_net_worth") != 0,
                 "warn": "Archived but the balance is not zero, so it still counts in coverage."
                         if a["visibility"] == "archived" and abs(a.get("current_balance") or 0) >= 0.005 else None,
             })
@@ -1175,7 +1192,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                        "category": {"id": r["category"]["id"], "name": r["category"]["name"],
                                     "color": hex_color(r["category"].get("color"))} if r["category"] else None}
                       for r in merchant_rule_list()],
-            "push_clear_others": db.get_kv("push_clear_others") == "1",
+            "push_clear_others": db.get_kv("push_clear_others") == "1", "notifications": push_kinds(db),
             "total": f"{total} transactions stored", "version": version, "updating": bool(u and u["state"] == "updating"),
             "colors": [{"name": c, "hex": HEX_COLORS[c]} for c in COLORS],
         }
@@ -2701,8 +2718,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/push/settings")
     async def push_settings(request: Request):
-        db.set_kv("push_clear_others", "1" if (await request.json()).get("clear_others") else "0")
-        return {"ok": True}
+        """clear_others, and kinds: any of the four notification switches (transactions, connections,
+        credits, prices). Only what is sent changes."""
+        body = await request.json()
+        if "clear_others" in body:
+            db.set_kv("push_clear_others", "1" if body.get("clear_others") else "0")
+        if isinstance(body.get("kinds"), dict):
+            set_push_kinds(db, body["kinds"])
+        return {"ok": True, "kinds": push_kinds(db)}
 
     @app.post("/api/push/opened")
     async def push_opened(request: Request):

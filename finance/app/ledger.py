@@ -181,7 +181,7 @@ def tip_info(t: dict) -> tuple[dict | None, float | None]:
     return None, diff
 
 
-def list_transactions(db: Database, *, reviewed: bool | None = None, account: str | None = None,
+def list_transactions(db: Database, *, reviewed: bool | None = None, account: str | list[str] | None = None,
                       before: tuple[str, str] | None = None, limit: int = 60,
                       where: str = "", params: tuple = ()) -> list[dict]:
     """Plaid transactions, newest first, with account and institution columns."""
@@ -189,9 +189,10 @@ def list_transactions(db: Database, *, reviewed: bool | None = None, account: st
     if reviewed is not None:
         clauses.append("t.reviewed = ?")
         args.append(1 if reviewed else 0)
-    if account:
-        clauses.append("t.account_id = ?")
-        args.append(account)
+    if account:  # one account, or any of several
+        ids = [account] if isinstance(account, str) else list(account)
+        clauses.append(f"t.account_id IN ({','.join('?' * len(ids))})")
+        args += ids
     if before:
         clauses.append("(t.date < ? OR (t.date = ? AND t.rowid < ?))")
         args += [before[0], before[0], int(before[1])]
