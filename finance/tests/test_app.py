@@ -1381,9 +1381,19 @@ def test_bill_learns_merchant_from_hand_tagged_charge(tmp_path, monkeypatch):
 
 
 def test_find_bills_asks_before_adding_and_search_finds_bill_names(tmp_path, monkeypatch):
-    rows = (monthly("tm", "Phone Co", 99.10, 11, [7, 8, 9, 10, 11])
-            + monthly("st", "Photo App", 22.99, 4, [7, 8, 9, 10, 11])
-            + monthly("rent", "Rent Co", 2000.0, 1, [8, 9, 10, 11]))
+    def recent(prefix, merchant, amount, day, n):
+        """A charge on this day of each of the last n months, up to today (the endpoint finds bills
+        still active as of today, so fixed dates go stale)."""
+        t = D.today()
+        y, m = (t.year, t.month) if t.day >= day else (t.year - (t.month == 1), (t.month - 2) % 12 + 1)
+        out = []
+        for i in range(n):
+            out.append((f"{prefix}{i}", "card", D(y, m, day).isoformat(), merchant.upper(), merchant, amount, 0,
+                        "RENT_AND_UTILITIES", "RENT_AND_UTILITIES_X", 1))
+            y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+        return out
+    rows = (recent("tm", "Phone Co", 99.10, 11, 5) + recent("st", "Photo App", 22.99, 4, 5)
+            + recent("rent", "Rent Co", 2000.0, 1, 4))
     db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
     H = {"X-Finance": "1"}
     def count():
@@ -2796,6 +2806,22 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         rid = rows["Rides"]["id"]
         assert c.post(f"/api/credits/{rid}", json={"marked": True}, headers=H).status_code == 200
         assert {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}["Rides"]["done"] is True
+        # A credit that never shows on the card: the amount used so far is entered by hand.
+        ride = lambda: {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}["Rides"]
+        assert ride()["used_value"] == 15 and ride()["amount_value"] == 15 and ride()["marked"] is True
+        assert c.post(f"/api/credits/{rid}", json={"used": 6.5}, headers=H).status_code == 200
+        r = ride()
+        assert (r["used"], r["left"], r["used_value"], r["done"], r["marked"]) == ("$6.50", "$8.50", 6.5, False, False)
+        assert r["line"].startswith("$6.50 of $15.00 · ends ")
+        assert c.post(f"/api/credits/{rid}", json={"used": 40}, headers=H).status_code == 200  # all of it, or more
+        assert ride()["done"] is True and ride()["marked"] is True and ride()["used_value"] == 15
+        assert c.post(f"/api/credits/{rid}", json={"used": 0}, headers=H).status_code == 200
+        assert ride()["used"] == "$0.00" and ride()["left"] == "$15.00" and ride()["marked"] is False
+        assert c.post(f"/api/credits/{rid}", json={"used": -1}, headers=H).status_code == 400
+        assert c.post(f"/api/credits/{rid}", json={"used": "x"}, headers=H).status_code == 400
+        assert c.post(f"/api/credits/{rid}", json={"used": 6.5}, headers=H).status_code == 200
+        assert c.post(f"/api/credits/{rid}", json={"marked": True}, headers=H).status_code == 200
+        assert ride()["done"] is True
         sid = rows["Streaming"]["id"]
         assert c.post(f"/api/credits/{sid}", json={"hidden": True}, headers=H).status_code == 200
         d = c.get("/api/credits").json()

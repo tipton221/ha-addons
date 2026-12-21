@@ -7,7 +7,8 @@ took over from a deleted income bill and a matching amount; or on the credit's c
 word of the credit's match text and no more than the credit's amount (plus room for tax). Credits
 often post a few days after the purchase, so one dated in the first few days of a period counts
 for the period before when that one still had room. A credit marked used by hand counts in full
-for that period.
+for that period; an amount used so far entered by hand (for a credit that never shows on the
+card) counts as that much, in place of what posted.
 
 A credit whose amount or date varies (store offers that come back as statement credits) has
 nothing to use up: it shows what came in this period (this month when the date varies) and this
@@ -109,7 +110,7 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
     if not credits:
         return []
     with db.connect() as conn:
-        marks = {(r["credit_id"], r["period_start"]) for r in conn.execute("SELECT * FROM credit_marks")}
+        marks = {(r["credit_id"], r["period_start"]): r["used"] for r in conn.execute("SELECT * FROM credit_marks")}
     owner = assign(credits, money_in)
     out = []
     for c in credits:
@@ -131,8 +132,10 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
             if p == start:
                 hits.append(t)
         amount = amount_for(c, start)
-        marked = (c["id"], start.isoformat()) in marks
-        got = amount if marked else round(min(used[start], amount), 2)
+        key = (c["id"], start.isoformat())
+        entered = marks.get(key)  # an amount used so far, entered by hand
+        marked = key in marks and (entered is None or entered + 0.005 >= amount)
+        got = amount if marked else round(min(used[start] if entered is None else entered, amount), 2)
         out.append({**c, "varies": False, "start": start, "end": end, "this_amount": amount, "used": got,
                     "left": round(max(0.0, amount - got), 2), "marked": marked,
                     "days_left": (end - today).days, "hits": hits})

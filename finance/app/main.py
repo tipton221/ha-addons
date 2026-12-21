@@ -2105,6 +2105,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     "fraction": round(c["used"] / c["this_amount"], 3) if c["this_amount"] else 0,
                     "left": money(c["left"]), "done": c["left"] <= 0, "soon": soon_, "marked": c["marked"],
                     "manual": bool(c["manual"]), "hidden": bool(c["hidden"]),
+                    # This period as numbers, for the editor's used and left fields.
+                    "used_value": c["used"], "amount_value": c["this_amount"],
                     "line": (f"{money(c['used'])} of {money(c['this_amount'])} · "
                              + ("used" if c["left"] <= 0 else f"ends {shortdate(c['end'].isoformat())}")),
                     "period": PERIOD_LABELS.get(c["period"], c["period"]),
@@ -2200,7 +2202,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/credits/{credit_id}")
     async def credit_edit(credit_id: int, request: Request):
-        """Rename, hide, or show a credit, change its amount or match words, or mark this period used."""
+        """Rename, hide, or show a credit, change its amount or match words, mark this period used, or
+        set how much of this period is used so far (used: 0 clears it, the full amount marks it used)."""
         body = await request.json()
         items = {c["id"]: c for c in card_credits.status(db, today())}
         c = items.get(credit_id)
@@ -2224,12 +2227,29 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 conn.execute("UPDATE credits SET amount=? WHERE id=?", (amount, credit_id))
             if "match" in body:
                 conn.execute("UPDATE credits SET match=? WHERE id=?", (str(body["match"] or "").strip()[:80], credit_id))
+            start = c["start"].isoformat()
             if "marked" in body:
+                conn.execute("DELETE FROM credit_marks WHERE credit_id=? AND period_start=?", (credit_id, start))
                 if body["marked"]:
-                    conn.execute("INSERT OR IGNORE INTO credit_marks VALUES (?, ?)", (credit_id, c["start"].isoformat()))
-                else:
-                    conn.execute("DELETE FROM credit_marks WHERE credit_id=? AND period_start=?",
-                                 (credit_id, c["start"].isoformat()))
+                    conn.execute("INSERT INTO credit_marks (credit_id, period_start) VALUES (?, ?)", (credit_id, start))
+            if "used" in body:
+                if c["varies"]:
+                    raise HTTPException(400, "This credit has no set amount to use up")
+                try:
+                    used = round(float(body["used"]), 2)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "Enter the amount used as a number")
+                if used < 0:
+                    raise HTTPException(400, "The amount used can't be less than zero")
+                # The amount this period, after any change to it in this same request.
+                december = c["period"] == "month" and c["start"].month == 12 and c.get("december_amount") is not None
+                top = amount if "amount" in body and not december else c["this_amount"]
+                conn.execute("DELETE FROM credit_marks WHERE credit_id=? AND period_start=?", (credit_id, start))
+                if used + 0.005 >= top:
+                    conn.execute("INSERT INTO credit_marks (credit_id, period_start) VALUES (?, ?)", (credit_id, start))
+                elif used > 0:
+                    conn.execute("INSERT INTO credit_marks (credit_id, period_start, used) VALUES (?, ?, ?)",
+                                 (credit_id, start, used))
         return {"ok": True}
 
     @app.get("/api/insights")
