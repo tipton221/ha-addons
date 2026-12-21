@@ -1948,6 +1948,8 @@ def test_inbox_tab_badge(tmp_path, monkeypatch):
         with db.connect() as conn:
             conn.execute("UPDATE plaid_items SET status='login_required'")
         assert 'id="tab-badge-accounts" aria-label="1 to fix">1</span>' in c.get("/bills").text
+        inbox = c.get("/api/inbox").json()
+        assert inbox["attention"] == 1 and len(inbox["attention_names"]) == 1   # which bank, for the Inbox notice
 
 
 def test_web_push_encryption_and_messages(tmp_path, monkeypatch):

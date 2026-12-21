@@ -598,7 +598,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         rest = resolve(db, all_list(chosen, pending=pending_only))
         cov = coverage(db, schedule(), today())
         with db.connect() as conn:
-            attention = conn.execute("SELECT COUNT(*) AS n FROM plaid_items WHERE status != 'ok'").fetchone()["n"]
+            attention_names = [r["institution"] or "A bank" for r in conn.execute(
+                "SELECT institution FROM plaid_items WHERE status != 'ok' ORDER BY institution")]
+            attention = len(attention_names)
             pending_count = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid' AND pending=1 "
                                          + (f"AND account_id IN ({','.join('?' * len(chosen))})" if chosen else ""),
                                          tuple(chosen)).fetchone()["n"]
@@ -611,7 +613,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "upcoming_out": sum(b["amount"] for b in upcoming if b["kind"] != "income"),
             "upcoming_in": sum(b["amount"] for b in upcoming if b["kind"] == "income"),
             "settings": settings, "plaid_ready": plaid is not None, "inbox": inbox, "cov": cov,
-            "attention": attention, "last_sync": db.get_kv("last_sync_at"),
+            "attention": attention, "attention_names": attention_names, "last_sync": db.get_kv("last_sync_at"),
             "groups": group_by_date(rest, today()), "more": page_after(rest),
             "accounts": plaid_accounts(), "selected": selected, "chosen": chosen, "pending_only": pending_only,
             "pending_count": pending_count,
@@ -682,7 +684,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "transit": (f"Counts {len(waiting)} payment{'' if len(waiting) == 1 else 's'} in transit as posted"
                             if waiting else None),
             },
-            "attention": c["attention"],
+            "attention": c["attention"], "attention_names": c["attention_names"],  # which banks stopped syncing
             "badges": {"inbox": inbox_count(), "accounts": account_issues()},  # the tab badges
             "synced_at": datetime.fromisoformat(synced).timestamp() if synced else None,
             "to_review": [txn_json(t, dated=True) for t in c["inbox"]],
@@ -1966,8 +1968,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 kind = t.get("type") or ""
                 if t.get("subtype") and t["subtype"] != kind:
                     kind += f" / {t['subtype']}"
-                activity.append({"name": t.get("name") or (t.get("subtype") or t.get("type") or "").capitalize(),
-                                 "detail": f"{shortdate(t['date'])} · {kind}", "amount": money(0 - t["amount"]),
+                bank = t.get("name") or (t.get("subtype") or t.get("type") or "").capitalize()
+                plain = activity_name(t)
+                # A plain name where the kind is known; the bank's own text then moves to the gray line.
+                activity.append({"name": plain or bank,
+                                 "detail": f"{shortdate(t['date'])} · {bank if plain else kind}", "amount": money(0 - t["amount"]),
                                  "inflow": t["amount"] < 0})
             accounts.append({"id": a["id"], "name": a["name"], "value": money(a["value"]),
                              "note": "History starts today; gains show from tomorrow" if new else None,
@@ -1975,6 +1980,29 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"value": money(inv["value"]), "periods": periods, "totals": totals,
                 "chart": inv["chart"], "starts": [{"period": k, "day": v} for k, v in inv["starts"].items()],
                 "accounts": accounts}
+
+    def activity_name(t: dict) -> str | None:
+        """A plain name for an investment transaction (Buy, Dividend, Transfer in), from Plaid's type
+        and subtype; None when the kind isn't one of the known ones."""
+        kind, sub = (t.get("type") or "").lower(), (t.get("subtype") or "").lower()
+        inflow = (t.get("amount") or 0) < 0
+        if "dividend" in sub:
+            return "Dividend"
+        if "interest" in sub:
+            return "Interest"
+        if "fee" in sub or kind == "fee":
+            return "Advisory fee" if "management" in sub or "advis" in (t.get("name") or "").lower() else "Fee"
+        if sub == "contribution":
+            return "Contribution"
+        if sub in ("withdrawal", "distribution"):
+            return "Withdrawal"
+        if sub == "transfer" or kind == "transfer":
+            return "Transfer in" if inflow else "Transfer out"
+        if kind == "buy" or sub == "buy":
+            return "Buy"
+        if kind == "sell" or sub == "sell":
+            return "Sell"
+        return None
 
     def limits_json(lim: dict, loan_bills: list) -> dict:
         def item(c):
