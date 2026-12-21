@@ -43,7 +43,7 @@ from .ledger import (COLORS, categories, colors_css, group_by_date, list_transac
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
 from . import credits as card_credits
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
-from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all, sync_ynab
+from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
 from .ynab_names import apply_ynab_names
 from .webhooks import Verifier
 from .ynab import YNAB
@@ -138,14 +138,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 if db.get_kv("bills_detected") != "1":
                     results["bills_added"] = save_detected(db, detect(db, datetime.now(PACIFIC).date()))
                     db.set_kv("bills_detected", "1")
-            if ynab.configured:
-                try:
-                    results["ynab"] = await sync_ynab(db, ynab)
-                    db.set_kv("ynab_error", "")
-                except Exception as e:
-                    log.warning("YNAB sync failed: %s", e)
-                    db.set_kv("ynab_error", type(e).__name__)
-                    results["ynab"] = {"error": type(e).__name__}
+            # YNAB is no longer synced (2.2.57). What was imported from it stays as stored history.
             if db.get_kv("ynab_names_applied") != "1" and ynab_names_ready():
                 results["ynab_names"] = apply_ynab_names(db)  # once; the Compare page can run it again
         results["refunds"] = check_refunds(db, today())
@@ -364,11 +357,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     def account_issues() -> int:
         """Things to fix on the Accounts tab: a bank connection that needs signing in again or failed,
-        one waiting for investment access, and a failed YNAB sync."""
+        or one waiting for investment access."""
         with db.connect() as conn:
             n = conn.execute("SELECT COUNT(*) FROM plaid_items WHERE status != 'ok' OR investments = 'consent'").fetchone()[0]
-        if ynab.configured and db.get_kv("ynab_error"):
-            n += 1
         return n
     templates.env.globals["account_issues"] = account_issues
     templates.env.globals["category"] = category
@@ -1090,10 +1081,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "FROM plaid_items ORDER BY institution")]
             total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
             ynab_total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='ynab'").fetchone()["n"]
-        ynab_status = None
-        if ynab.configured:
-            ynab_status = {"last_sync": db.get_kv("ynab_last_sync_at"), "error": db.get_kv("ynab_error"),
-                           "count": ynab_total}
+        ynab_status = {"count": ynab_total} if ynab_total else None
         return templates.TemplateResponse(request, "accounts.html", {
             "settings": settings, "plaid_ready": plaid is not None, "items": items,
             "accounts": plaid_accounts(), "total": total, "ynab": ynab_status,
@@ -1155,14 +1143,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "add_investments": ("Allow investments" if i["investments"] == "consent" else "Add investments")
                     if ok and i["invest_accounts"] and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
             })
-        if not ynab.configured:
-            ynab_line = "YNAB: not set up"
-        elif db.get_kv("ynab_error"):
-            ynab_line = f"YNAB: last sync failed ({db.get_kv('ynab_error')})"
-        elif db.get_kv("ynab_last_sync_at"):
-            ynab_line = f"YNAB: {ynab_total} transactions imported, synced {local(db.get_kv('ynab_last_sync_at'))}"
-        else:
-            ynab_line = "YNAB: waiting for the first sync"
+        ynab_line = (f"YNAB is no longer synced. The {ynab_total} transactions imported from it are kept."
+                     if ynab_total else "")
         u = server_update()
         version = None
         if u:

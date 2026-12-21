@@ -2329,7 +2329,7 @@ def test_accounts_json_for_the_native_app(tmp_path, monkeypatch):
         assert a["subtitle"] == "Acme · Credit card · pill: Travel · bank name: Acme Card" and a["warn"] is None
         conn_ = d["connections"][0]
         assert conn_["name"] == "Acme" and conn_["ok"] and conn_["subtitle"] == "Not synced yet"
-        assert d["ynab"].startswith("YNAB: ") and d["total"] == "0 transactions stored"
+        assert d["ynab"] == ""  # YNAB is no longer synced; with nothing imported there is no line
         assert d["categories"] and d["categories"][0]["color"].startswith("#") and d["kinds"][0]["id"] == "spending"
         assert d["rules"] == [] and d["push_clear_others"] is False and len(d["colors"]) == 10
         page = c.get("/link?link=connect").text  # Plaid alone, for the native sheet: no tab bar
