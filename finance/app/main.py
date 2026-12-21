@@ -2518,11 +2518,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             early = (d.month, d.day) <= (4, 15)
             if year not in ((y, y - 1, 0) if early else (y, 0)):
                 raise HTTPException(400, "It can count for its own year, the year before (through April 15), or not at all")
-            if year == y:
-                conn.execute("DELETE FROM contribution_years WHERE id=?", (cid,))
-            else:
-                conn.execute("INSERT INTO contribution_years VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET year=excluded.year",
-                             (cid, year))
+            # Its own year is stored too: a deposit taken for a dividend is left out until it is set to count.
+            conn.execute("INSERT INTO contribution_years VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET year=excluded.year",
+                         (cid, year))
             conn.execute("UPDATE investment_txns SET tax_year=NULL WHERE id=?", (cid,))
         return {"ok": True}
 
