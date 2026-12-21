@@ -1547,6 +1547,60 @@ def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
         assert "Contribution limits" in page and "Investments" in page
 
 
+def test_contributions_count_once_and_dividends_are_left_out(tmp_path, monkeypatch):
+    from app.investments import flows, limits
+    db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 0.0, None)])
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET subtype='roth' WHERE account_id='roth'")
+        rows = [("a", "2026-10-15", "Transfer in", -250, "transfer", "transfer", None),
+                ("a2", "2026-10-15", "Transfer in", -250, "transfer", "transfer", None),   # sent again under a new id
+                ("b", "2026-11-16", "Transfer in", -250, "transfer", "transfer", None),
+                ("d", "2026-11-07", "", -1.5, "cash", "deposit", None),                      # a dividend
+                ("e", "2026-11-16", "Buy", 251.5, "buy", "buy", "s1")]
+        for r in rows:
+            conn.execute("INSERT INTO investment_txns (id, account_id, date, name, amount, type, subtype, security_id) "
+                         "VALUES (?, 'roth', ?, ?, ?, ?, ?, ?)", r)
+        # An account whose contributions are deposits keeps them; one that names a security is a dividend.
+        conn.execute("INSERT INTO accounts (account_id, item_id, name, type, subtype, source) "
+                     "VALUES ('ira2', 'i1', 'Other IRA', 'investment', 'ira', 'plaid')")
+        conn.execute("INSERT INTO investment_txns (id, account_id, date, name, amount, type, subtype, security_id) VALUES "
+                     "('f', 'ira2', '2026-09-01', 'Deposit', -400, 'cash', 'deposit', NULL), "
+                     "('g', 'ira2', '2026-09-02', 'Dividend', -3, 'cash', 'deposit', 's1')")
+    assert flows(db, ["roth", "ira2"]) == {"roth": [("2026-10-15", 250), ("2026-11-16", 250)], "ira2": [("2026-09-01", 400)]}
+    y = limits(db, D(2026, 11, 20))["years"][0]
+    assert y["ira"] == 900.0 and sorted(c["id"] for c in y["ira_ignored"]) == ["d", "g"]
+    with TestClient(app) as c:   # a deposit taken for a dividend can be set to count
+        c.cookies.set("finance_session", "tok")
+        assert c.post("/api/investments/tax-year", json={"id": "d", "year": 2026}, headers={"X-Finance": "1"}).status_code == 200
+    assert limits(db, D(2026, 11, 20))["years"][0]["ira"] == 901.5
+    assert ("2026-11-07", 1.5) in flows(db, ["roth"])["roth"]
+
+
+def test_sync_drops_activity_plaid_no_longer_sends(tmp_path):
+    from app.sync import sync_investments
+    db = Database(tmp_path / "f.db")
+    seed_item(db)
+    today = D.today()
+    recent, old = (today - timedelta(days=10)).isoformat(), (today - timedelta(days=900)).isoformat()
+
+    class InvPlaid:
+        async def investments_holdings(self, token):
+            return {"accounts": [{"account_id": "roth"}], "holdings": [], "securities": []}
+
+        async def investments_transactions(self, token, start, end):
+            return {"investment_transactions": [
+                {"investment_transaction_id": "new", "account_id": "roth", "date": recent, "name": "Transfer in",
+                 "amount": -250.0, "type": "transfer", "subtype": "transfer"}], "securities": []}
+
+    with db.connect() as conn:
+        for tid, acct, day in (("stale", "roth", recent), ("ancient", "roth", old), ("other", "plan", recent)):
+            conn.execute("INSERT INTO investment_txns (id, account_id, date, amount, type, subtype) "
+                         "VALUES (?, ?, ?, -250, 'transfer', 'transfer')", (tid, acct, day))
+    asyncio.run(sync_investments(db, InvPlaid(), {"item_id": "i1", "access_token": "tok", "investments_synced": None}))
+    with db.connect() as conn:
+        assert sorted(r[0] for r in conn.execute("SELECT id FROM investment_txns")) == ["ancient", "new", "other"]
+
+
 def test_sync_investments_and_consent(tmp_path):
     from app.sync import sync_investments
     db = Database(tmp_path / "f.db")
@@ -1624,7 +1678,7 @@ def test_entered_balances_anchor_gains_and_ira_transfers_count(tmp_path, monkeyp
     assert plan["first"] == "2025-12-31" and plan["periods"]["all"]["since"] == "2025-12-31"
     assert plan["periods"]["ytd"]["gain"] == 4500.0
     assert plan["periods"]["3m"]["gain"] is None and plan["periods"]["3m"]["needs"] == "2026-08-15"
-    assert limits(db, D(2026, 11, 15))["years"][0]["ira"] == 253.01
+    assert limits(db, D(2026, 11, 15))["years"][0]["ira"] == 250.0   # the small deposit is income: this account is funded by transfers
     H = {"X-Finance": "1"}
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")

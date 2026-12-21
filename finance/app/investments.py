@@ -30,6 +30,32 @@ FLOW_SUBTYPES = {"contribution", "deposit", "withdrawal", "distribution", "trans
 FLOW_TYPES = {"cash", "transfer"}
 # Money coming into an IRA. Some providers report contributions as transfers in.
 CONTRIBUTION_SUBTYPES = {"contribution", "deposit", "transfer"}
+
+
+def money_moved(rows: list[dict]) -> list[dict]:
+    """The rows that are money put in or taken out, from one account's or several accounts' activity.
+
+    A row Plaid sent twice under two ids (the same account, day, amount, kind and name) is kept once.
+    A cash "deposit" that is a dividend or interest is marked `income`: the row names a security, or
+    the account's contributions arrive as transfers, so its deposits are not contributions. Income
+    is not money put in unless the row was set to count for a year by hand.
+    """
+    by_transfer = {r["account_id"] for r in rows if r["type"] == "transfer" and r["subtype"] == "transfer"
+                   and r["amount"] < 0}
+    seen, out = set(), []
+    for r in rows:
+        if r["type"] not in FLOW_TYPES or r["subtype"] not in FLOW_SUBTYPES or not r["amount"]:
+            continue
+        r["income"] = bool(r["type"] == "cash" and r["subtype"] == "deposit"
+                           and (r["security_id"] or r["account_id"] in by_transfer))
+        key = (r["account_id"], r["date"], r["amount"], r["type"], r["subtype"], r["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
 GAP_DAYS = 35   # a hand-entered balance further than this before a period's start can't anchor it
 IRA_SUBTYPES = {"ira", "roth"}          # Plaid subtypes under the personal IRA limit
 # Employee deferral limits (IRS). 403(b), 401(k), and 457(b) each have the plan limit; a 457(b)
@@ -84,11 +110,18 @@ def flows(db: Database, ids: list[str]) -> dict[str, list[tuple[str, float]]]:
     marks = ",".join("?" * len(ids))
     with db.connect() as conn:
         plaid_from: dict[str, str] = {}
-        for r in conn.execute(f"SELECT account_id, date, amount, type, subtype FROM investment_txns "
-                              f"WHERE account_id IN ({marks}) ORDER BY date", tuple(ids)):
+        activity = [dict(r) for r in conn.execute(
+            f"SELECT id, account_id, date, name, amount, type, subtype, security_id, tax_year FROM investment_txns "
+            f"WHERE account_id IN ({marks}) ORDER BY date, id", tuple(ids))]
+        choices = {r["id"]: r["year"] for r in conn.execute("SELECT id, year FROM contribution_years")}
+        for r in activity:
             plaid_from.setdefault(r["account_id"], r["date"])
-            if r["type"] in FLOW_TYPES and r["subtype"] in FLOW_SUBTYPES and r["amount"]:
-                out[r["account_id"]].append((r["date"], -r["amount"]))
+        for r in money_moved(activity):
+            chosen = choices.get(r["id"], r["tax_year"])
+            # Set to "not a contribution" by hand, or income nobody set to count: growth, not money put in.
+            if chosen == 0 or (r["income"] and chosen is None):
+                continue
+            out[r["account_id"]].append((r["date"], -r["amount"]))
         # Money put in by hand is spread evenly, week by week, over the time since the previous
         # entry: payroll contributions arrive all through it, not on the day the balance was checked.
         prev: dict[str, str] = {}
@@ -276,12 +309,12 @@ def ira_contributions(db: Database) -> list[dict]:
             if r["contribution_bill"]:
                 bills[r["account_id"]] = r["contribution_bill"]
         choices = {r["id"]: r["year"] for r in conn.execute("SELECT id, year FROM contribution_years")}
-        rows = [dict(r) for r in conn.execute(
-            "SELECT t.id, t.account_id, t.date, t.name, t.amount, t.type, t.subtype, t.tax_year FROM investment_txns t "
+        rows = money_moved([dict(r) for r in conn.execute(
+            "SELECT t.id, t.account_id, t.date, t.name, t.amount, t.type, t.subtype, t.tax_year, t.security_id "
+            "FROM investment_txns t "
             f"WHERE t.account_id IN (SELECT account_id FROM accounts WHERE source='plaid' AND subtype IN ({ira_marks})) "
-            f"AND t.type IN ('cash', 'transfer') AND t.amount < 0 "
-            f"AND t.subtype IN ({','.join('?' * len(CONTRIBUTION_SUBTYPES))})",
-            tuple(IRA_SUBTYPES) + tuple(CONTRIBUTION_SUBTYPES))]
+            "ORDER BY t.date, t.id", tuple(IRA_SUBTYPES))])
+        rows = [r for r in rows if r["amount"] < 0 and r["subtype"] in CONTRIBUTION_SUBTYPES]
         plaid_from = {r["account_id"]: r["d"] for r in conn.execute(
             "SELECT account_id, MIN(date) AS d FROM investment_txns GROUP BY account_id")}
         links = defaultdict(list)
@@ -317,6 +350,8 @@ def ira_contributions(db: Database) -> list[dict]:
         r["account"] = accts.get(r["account_id"], "")
         r["own_year"] = d.year
         chosen = choices.get(r["id"], r["tax_year"])
+        if chosen is None and r.get("income"):
+            chosen = 0   # a dividend or interest: listed under "not counted", where it can be switched back
         r["year"] = d.year if chosen is None else chosen   # 0: not a contribution
         r["can_switch"] = (d.month, d.day) <= IRA_PRIOR_YEAR_UNTIL
         r["source"] = {"ynab": "YNAB", "bill": "the recurring bill"}.get(r["type"], "Plaid")

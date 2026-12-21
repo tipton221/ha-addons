@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -323,6 +324,15 @@ async def sync_investments(db: Database, plaid: Plaid, item: dict) -> dict:
                 (t["investment_transaction_id"], t["account_id"], t["date"], _clean(t.get("name")), t["amount"],
                  t.get("type"), t.get("subtype"), t.get("quantity"), t.get("price"), t.get("fees"),
                  t.get("security_id")))
+        # Plaid sometimes gives a transaction a new id later. The copy under the old id is no longer in
+        # its answer, so drop it, account by account, and only where Plaid sent that account something.
+        start = (today - timedelta(days=days)).isoformat()
+        sent = defaultdict(set)
+        for t in activity["investment_transactions"]:
+            sent[t["account_id"]].add(t["investment_transaction_id"])
+        for account_id, ids in sent.items():
+            conn.execute(f"DELETE FROM investment_txns WHERE account_id=? AND date>=? AND id NOT IN "
+                         f"({','.join('?' * len(ids))})", (account_id, start, *ids))
         conn.execute("UPDATE plaid_items SET investments='on', investments_synced=COALESCE(investments_synced, ?) "
                      "WHERE item_id=?", (today.isoformat(), item["item_id"]))
     return {"holdings": len(holdings.get("holdings") or []), "activity": len(activity["investment_transactions"])}
