@@ -1370,7 +1370,19 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             warn = f"None since {shortdate(b['last_date'])}. " + ("Archive it if it ended." if income else "Not counted; archive it if it ended.")
         account = labels.get(b.get("account_id") or "")
         choice, every = cadence_parts(b["cadence"])
+        # For the app's lists: when it is next and what pays it, on one short line.
+        due = b.get("next_due") if not b["archived_on"] else None
+        short = [f"{'By' if b.get('window_opens') else 'Next'} {shortdate(due.isoformat())}"] if due else []
+        if not due and b["archived_on"]:
+            short.append(f"Archived {shortdate(b['archived_on'])}")
+        if b["cadence"] not in ("monthly", "biweekly"):
+            short.append(cadence)
+        if account:
+            short.append(account["pill"])
         return {
+            "next": due.isoformat() if due else None, "line": " · ".join(short),
+            "monthly": b["cadence"] in ("monthly", "biweekly"),
+            "last": f"{shortdate(b['last_date'])} · {money(b['last_amount'])}" if b.get("last_date") else None,
             "id": b["id"], "name": b["name"], "kind": b["kind"], "color": hex_color(b.get("color"), "green" if income else "purple"),
             "color_name": valid_color(b.get("color"), "green" if income else "purple"),
             "amount": f"{'≈ ' if b.get('varies') else ''}{'+' if income else ''}{money(b['amount'])}",
@@ -1452,7 +1464,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         counted = [t for t in cov["transit"] if not t["late"]]
         monthly_total = sum(b["monthly_equivalent"] for b in bills if b["active"] and not b["stale"])
         monthly_income = sum(b["monthly_equivalent"] for b in income if not b["stale"])
+        counted_bills = [b for b in bills if b["active"] and not b["stale"]]
+        upcoming = counted_bills + [b for b in income if not b["stale"]]
+        going_out = sum(b["amount"] for b in counted_bills)
+        coming_in = sum(b["amount"] for b in upcoming if b["kind"] == "income")
         return {
+            # What all bills average a month, split into the monthly ones and the rest.
+            "summary": {"average": money(monthly_total),
+                        "monthly": money(sum(b["monthly_equivalent"] for b in counted_bills
+                                             if b["cadence"] in ("monthly", "biweekly"))),
+                        "other": money(sum(b["monthly_equivalent"] for b in counted_bills
+                                           if b["cadence"] not in ("monthly", "biweekly")))},
+            # Every bill and income by its next date, with the totals of those next payments (as the Inbox had).
+            "scheduled": {"ids": [b["id"] for b in sorted(upcoming, key=lambda b: b["next_due"]) if b.get("next_due")],
+                          "count": len(upcoming), "out": f"-{money(going_out)}",
+                          "in": f"+{money(coming_in)}" if coming_in else None},
             "coverage": {
                 "title": f"Coverage through {shortdate(cov['payday'].isoformat())}",
                 "rows": [
@@ -2105,6 +2131,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["this_amount"]),
                     "fraction": round(c["used"] / c["this_amount"], 3) if c["this_amount"] else 0,
                     "left": money(c["left"]), "done": c["left"] <= 0, "soon": soon_, "marked": c["marked"],
+                    "ends": shortdate(c["end"].isoformat()),
                     "manual": bool(c["manual"]), "hidden": bool(c["hidden"]),
                     # This period as numbers, for the editor's used and left fields.
                     "used_value": c["used"], "amount_value": c["this_amount"],
@@ -2117,7 +2144,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                               c["days_left"], c["sort"])):
             if not c["hidden"]:
                 groups.setdefault(c["account_id"] or "", []).append(one(c))
+        open_ = [c for c in items if not c["hidden"] and not c["varies"] and c["left"] > 0]
+        countable = [c for c in items if not c["hidden"] and not c["varies"]]
         return {
+            # The top card of the Bills tab's Credits section.
+            "summary": {"left": money(sum(c["left"] for c in open_)),
+                        "by": shortdate(min(c["end"] for c in open_).isoformat()) if open_ else None,
+                        "open": len(open_), "count": len(countable),
+                        "monthly": money(sum(c["amount"] / card_credits.PERIOD_MONTHS.get(c["period"], 1) for c in countable))}
+                       if countable else None,
             "imported": db.get_kv("credits_imported") == "1" or bool(items),
             "groups": [{"account": labels.get(k, "Any card"), "items": v} for k, v in groups.items()],
             "hidden": [one(c) for c in items if c["hidden"]],

@@ -2342,6 +2342,12 @@ def test_bills_json_for_the_native_app(tmp_path, monkeypatch):
         assert d["paydays"]["paycheck"]["name"] == "Payroll"
         assert {a["id"] for a in d["accounts"]} == {"k1", "c1"} and len(d["colors"]) == 10
         assert d["archived"] == [] and d["transit"] is None
+        # For the app's four sections: the short line, the split by schedule, and Scheduled by next date.
+        assert bill["monthly"] and bill["next"] and bill["line"].startswith("Next ") and bill["line"].endswith(" · Acme Card")
+        assert bill["last"].endswith(" · $15.99")
+        assert d["summary"] == {"average": "$15.99", "monthly": "$15.99", "other": "$0.00"}
+        assert d["scheduled"]["count"] == 2 and d["scheduled"]["out"] == "-$15.99" and d["scheduled"]["in"] == "+$2,000.00"
+        assert set(d["scheduled"]["ids"]) == {bill["id"], d["income"][0]["id"]}
         assert c.post(f"/api/bills/{bill['id']}/archive", json={}, headers=H).status_code == 200
         d = c.get("/api/bills").json()
         assert d["bills"] == [] and d["archived"][0]["note"].startswith("Archived ") and d["archived"][0]["archived"]
@@ -2906,6 +2912,10 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         assert d["imported"] and d["groups"][0]["account"] == "Card A"
         rows = {x["name"]: x for x in d["groups"][0]["items"]}
         assert rows["Streaming"]["used"] == "$5.00" and rows["Streaming"]["fraction"] == 0.25
+        # The Credits section's top card: what is left to use, how many still have money, the worth a month.
+        assert d["summary"]["left"] == "$30.00" and d["summary"]["open"] == 2 and d["summary"]["count"] == 2
+        assert d["summary"]["monthly"] == "$35.00" and d["summary"]["by"] == rows["Streaming"]["ends"]
+        assert c.get("/api/credits").json()["summary"] is not None
         rid = rows["Rides"]["id"]
         assert c.post(f"/api/credits/{rid}", json={"marked": True}, headers=H).status_code == 200
         assert {x["name"]: x for x in c.get("/api/credits").json()["groups"][0]["items"]}["Rides"]["done"] is True
