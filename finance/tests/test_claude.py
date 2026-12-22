@@ -1,0 +1,284 @@
+"""Version 2.2.69: month reviews, Search in plain words, and the Claude key and spending limit.
+Claude is a stand-in here: nothing is sent anywhere."""
+import json
+from datetime import date, datetime
+from types import SimpleNamespace as NS
+
+import anthropic
+import httpx2
+import pytest
+from fastapi.testclient import TestClient
+
+from test_app import H, seed, signed_in_client  # first: it puts the app on the path
+
+from app import ask, reviews
+from app.claude import MODEL, Claude, clean
+from app.db import Database
+from app.insights import monthly
+from app.ledger import list_transactions, resolve
+
+CARD = [("card", "Card A", "credit", 100.0, None)]
+
+
+class FakeClaude:
+    """Answers with what it's given, and keeps what it was asked."""
+
+    def __init__(self, *answers, stop="end_turn"):
+        self.answers, self.stop, self.asked = list(answers), stop, []
+        self.beta = NS(messages=NS(create=self.create))
+
+    def with_options(self, **_):
+        return self
+
+    async def create(self, **kw):
+        self.asked.append(kw)
+        a = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(a, Exception):
+            raise a
+        return NS(content=[NS(type="thinking"), NS(type="text", text=json.dumps(a))], stop_reason=self.stop,
+                  usage=NS(input_tokens=1000, output_tokens=500, iterations=None))
+
+
+def history(db):
+    rows, n = [], 0
+    def add(day, name, amount, cat="GENERAL_MERCHANDISE"):
+        nonlocal n
+        n += 1
+        rows.append((f"t{n}", "card", day, name.upper(), name, amount, 0, cat, "X", 1))
+    for m in ("2026-06", "2026-07", "2026-08", "2026-09"):
+        add(f"{m}-01", "Old Flat", 1000, "RENT_AND_UTILITIES")
+        add(f"{m}-12", "Corner Market", 200, "FOOD_AND_DRINK")
+    add("2026-10-03", "Big Van Movers", 1500)
+    add("2026-10-04", "New Flat", 1800, "RENT_AND_UTILITIES")
+    add("2026-10-12", "Corner Market", 210, "FOOD_AND_DRINK")
+    seed(db, rows, accounts=CARD)
+    return rows
+
+
+ANSWER = {"headline": "You moved, which brought movers and a new rent.",
+          "reasons": [{"title": "The move.", "text": "Movers cost $1,500. That is about $1,234 more. It was 40% of the month.", "lines": [1, 2, 99, 2]},
+                      {"title": "Old rent stopped", "text": "Your old flat is gone \u2014 nothing charged there.", "lines": [3, 1]}],
+          "summary": "A heavier month than usual.", "watch": ["Your new rent repeats every month.", "Expect $9,999 more."]}
+
+
+def review_of(db, m, today, out=ANSWER, noted=None):
+    rows = resolve(db, list_transactions(db, limit=0))
+    c = reviews.compare(reviews.entries(db, rows), m, today)
+    text = reviews.prompt(c, monthly(db, rows, today)["months"][-1], noted or {}, [])
+    return c, text, reviews.build(out, c, text)
+
+
+def test_reasons_add_up_and_made_up_amounts_are_dropped(tmp_path):
+    db = Database(tmp_path / "f.db")
+    history(db)
+    c, text, r = review_of(db, "2026-10", date(2026, 11, 20), noted={"2026-10": "Moved to a new city", "2026-01": "Too old"})
+    # The first month on record is left out of what's usual, since it may start partway through.
+    assert c["before"] == ["2026-07", "2026-08", "2026-09"] and c["spent"] == 3510 and round(c["usual"]) == 1200
+    assert [x["name"] for x in c["lines"]] == ["New Flat", "Big Van Movers", "Old Flat", "Corner Market"]
+    assert "Moved to a new city" in text and "Too old" not in text
+    assert [x["title"] for x in r["reasons"]] == ["The move", "Old rent stopped"]
+    assert [x["change"] for x in r["reasons"]] == [3300, -1000]     # a line counts once, and line 99 isn't one
+    assert r["reasons"][0]["text"] == "Movers cost $1,500."          # not the made-up amount or the percentage
+    assert r["reasons"][1]["text"] == "Your old flat is gone, nothing charged there."
+    assert round(sum(x["change"] for x in r["reasons"]) + r["other"], 2) == r["change"] == 2310
+    assert r["watch"] == ["Your new rent repeats every month."]
+
+
+def test_current_month_compares_the_same_days(tmp_path):
+    db = Database(tmp_path / "f.db")
+    history(db)
+    c, text, r = review_of(db, "2026-10", date(2026, 10, 5))
+    assert c["partial"] and round(c["usual"]) == 1000 and "days 1 to 5" in text  # groceries come on the 12th
+    assert r["summary"] == ""
+
+
+def test_no_review_without_enough_history(tmp_path):
+    db = Database(tmp_path / "f.db")
+    history(db)
+    rows = reviews.entries(db, resolve(db, list_transactions(db, limit=0)))
+    assert reviews.compare(rows, "2026-07", date(2026, 11, 20)) is None
+    assert reviews.compare(rows, "2026-09", date(2026, 11, 20)) is not None
+
+
+def test_reviews_are_written_once_until_something_changes(tmp_path):
+    import asyncio
+    db = Database(tmp_path / "f.db")
+    history(db)
+    fake = FakeClaude(ANSWER)
+    claude = Claude(db, tmp_path / "claude.key", lambda: "2026-11", fake)
+    rv = reviews.Reviews(db, claude)
+
+    def due(today):
+        rows = resolve(db, list_transactions(db, limit=0))
+        return rv.due(reviews.entries(db, rows), monthly(db, rows, today)["months"], today, ["Club, $50 due December 1"])
+
+    jobs = due(date(2026, 11, 20))
+    assert [j["m"] for j in jobs] == ["2026-10", "2026-09"][:len(jobs)]
+    assert "Coming up" in jobs[0]["text"] and all("Coming up" not in j["text"] for j in jobs[1:])
+    for j in jobs:
+        assert asyncio.run(rv.write(j, "2026-11-20"))
+    assert due(date(2026, 11, 20)) == [] == due(date(2026, 11, 21))
+    with db.connect() as conn:
+        conn.execute("UPDATE transactions SET amount=1700 WHERE amount=1800")
+    assert due(date(2026, 11, 20)) == []                                  # already written that day
+    assert [j["m"] for j in due(date(2026, 11, 21))] == ["2026-10"]
+    reviews.set_note(db, "2026-10", "Moved")
+    assert [j["m"] for j in due(date(2026, 11, 20))] == ["2026-10"]       # a note doesn't wait
+    # Sonnet at $2 and $10 per million tokens: 1,000 in and 500 out is $0.007.
+    assert claude.usage()["insights"] == pytest.approx(0.007 * len(jobs))
+    assert fake.asked[0]["model"] == MODEL and fake.asked[0]["output_config"]["effort"] == "medium"
+
+
+def test_limit_switches_and_failures(tmp_path):
+    import asyncio
+    db = Database(tmp_path / "f.db")
+    claude = Claude(db, tmp_path / "claude.key", lambda: "2026-11", FakeClaude({"a": 1}))
+    go = lambda f="search": asyncio.run(claude.ask(f, "s", "u", {}, "low", 100, 5.0))  # noqa: E731
+    assert go() == {"a": 1}
+    claude.set_settings({"search": False, "other": True})
+    assert go() is None and go("insights") == {"a": 1}
+    db.set_kv("claude_usage", json.dumps({"2026-11": {"insights": 10.0}}))
+    assert go("insights") is None
+    db.set_kv("claude_usage", "{}")
+    claude._client = FakeClaude({"a": 1}, stop="max_tokens")
+    assert go("insights") is None and "max_tokens" in claude.last_error and claude.usage()["insights"] > 0
+    claude._client = FakeClaude(anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x")))
+    assert go("insights") is None and claude.last_error == "Couldn't reach Claude"
+
+
+def test_the_real_sdk_sends_what_we_mean(tmp_path):
+    """Through the actual client, with the network replaced: the request's shape and headers."""
+    import asyncio
+    seen = {}
+
+    def server(request):
+        seen.update(body=json.loads(request.content), beta=request.headers.get("anthropic-beta"))
+        return httpx2.Response(200, json={
+            "id": "m", "type": "message", "role": "assistant", "model": MODEL, "stop_reason": "end_turn", "stop_sequence": None,
+            "content": [{"type": "text", "text": "{\"ok\": true}"}],
+            "usage": {"input_tokens": 1000, "output_tokens": 100, "iterations": [
+                {"type": "message", "input_tokens": 1000, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                {"type": "fallback_message", "input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}]}})
+
+    db = Database(tmp_path / "f.db")
+    client = anthropic.AsyncAnthropic(api_key="made-up", http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(server)))
+    claude = Claude(db, tmp_path / "claude.key", lambda: "2026-11", client)
+    assert asyncio.run(claude.ask("search", "s", "u", ask.SCHEMA, "low", 4000, 13.0)) == {"ok": True}
+    assert seen["body"]["fallbacks"] == "default" and "server-side-fallback-2026-07-01" in seen["beta"]
+    assert seen["body"]["output_config"]["format"]["type"] == "json_schema" and "thinking" not in seen["body"]
+    assert claude.usage()["search"] == pytest.approx((2000 * 2 + 100 * 10) / 1e6)  # both attempts
+
+
+def test_question_becomes_filters(tmp_path):
+    cats, accts = [{"id": 7, "name": "Dining"}, {"id": 9, "name": "Travel"}], [{"account_id": "card", "label": "Card A"}]
+    out = {"found": True, "say": "Dining \u2013 over $50", "words": "", "categories": [1, 5, 1], "accounts": [1], "start": "2026-12-31",
+           "end": "2026-10-01", "min": 1250, "max": 0, "flow": "out", "only": ["pending"], "sort": "largest"}
+    assert ask.filters(out, cats, accts) == [("start", "2026-10-01"), ("end", "2026-12-31"), ("min", "1,250.00"), ("flow", "out"),
+                                             ("pending", "1"), ("account", "card"), ("category", "7"), ("sort", "largest")]
+    assert ask.filters({**out, "start": "October", "min": -4, "sort": "nope"}, cats, accts)[0] == ("end", "2026-10-01")
+    assert clean("a \u2014 b, 3\u20135") == "a, b, 3-5"
+
+
+def test_app_search_notes_and_key(tmp_path, monkeypatch):
+    c = TestClient(signed_in_client(tmp_path, monkeypatch))
+    c.cookies.set("finance_session", "tok")
+    db = Database(tmp_path / "finance.db")
+    seed(db, [("a", "card", "2026-10-02", "UBER TRIP", "Uber", 20, 0, "X", "X", 1), ("b", "card", "2026-10-03", "LYFT RIDE", "Lyft", 15, 0, "X", "X", 1),
+              ("d", "card", "2026-10-04", "BOOKS", "Books", 9, 0, "X", "X", 1)], accounts=CARD)
+    assert c.get("/api/search?q=uber+|+lyft").json()["title"] == "2 results"
+    assert c.get("/api/search").json()["ask"] is False
+    assert c.post("/api/search/ask", json={"text": "rides"}, headers=H).status_code == 400
+    s = c.get("/api/claude").json()
+    assert s["configured"] is False and s["limit"] == "$10" and "key" not in json.dumps(s).replace("key_", "")
+
+    async def accepted(self, key):
+        self.key_path.write_text(key)
+        return None if key == "good" else "Anthropic didn't accept that key."
+    monkeypatch.setattr(Claude, "set_key", accepted)
+    assert c.post("/api/claude/key", json={"key": "bad"}, headers=H).status_code == 400
+    assert "good" not in c.post("/api/claude/key", json={"key": " good "}, headers=H).text
+    assert c.get("/api/search").json()["ask"] is True
+    fake = FakeClaude({"found": True, "say": "Rides", "words": "uber | lyft", "categories": [], "accounts": [], "start": "", "end": "",
+                       "min": 0, "max": 0, "flow": "out", "only": [], "sort": "date"})
+    monkeypatch.setattr(Claude, "_api", lambda self: fake)
+    assert c.post("/api/insights/note", json={"m": "2026-10", "text": " Moved  away "}, headers=H).json() == {"ok": True}
+    assert c.post("/api/insights/note", json={"m": "soon", "text": "x"}, headers=H).status_code == 400
+    r = c.post("/api/search/ask", json={"text": "how much on rides since I moved"}, headers=H).json()
+    assert r == {"found": True, "say": "Rides", "query": [{"name": "q", "value": "uber | lyft"}, {"name": "flow", "value": "out"}]}
+    sent = fake.asked[-1]["messages"][0]["content"]
+    assert "2026-10: Moved away" in sent and "Uber" not in sent and "20" + ".00" not in sent  # no transactions
+    m = [x for x in c.get("/api/insights").json()["months"] if x["m"] == "2026-10"][0]
+    assert m["note"] == "Moved away" and m["review"] is None
+
+
+def test_review_reaches_the_app(tmp_path, monkeypatch):
+    c = TestClient(signed_in_client(tmp_path, monkeypatch))
+    c.cookies.set("finance_session", "tok")
+    db = Database(tmp_path / "finance.db")
+    history(db)
+    _, _, r = review_of(db, "2026-10", date(2026, 11, 20))
+    db.set_kv("month_reviews", json.dumps({"2026-10": r | {"sig": "x", "day": "2026-11-20", "note": "{}"}}))
+    d = c.get("/api/insights").json()
+    v = [x for x in d["months"] if x["m"] == "2026-10"][0]["review"]
+    assert v["compared"] == "$2,310 more than usual" and v["basis"] == "Usual is $1,200, the average of the 3 months before"
+    assert [x["change"] for x in v["reasons"]] == ["+$3,300", "-$1,000"] and v["other"] == "+$10"
+    assert d["claude"] == {"on": False, "writing": []}
+    c.post("/api/claude", json={"insights": False}, headers=H)
+    assert all(x["review"] is None for x in c.get("/api/insights").json()["months"])
+
+
+def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch):
+    import time
+
+    from app import main
+    from app.main import create_app
+    from test_app import make_settings
+    signed_in_client(tmp_path, monkeypatch)
+    db = Database(tmp_path / "finance.db")
+    history(db)
+
+    hour = 1
+
+    class November(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 2, hour, tzinfo=tz)
+    monkeypatch.setattr(main, "datetime", November)
+    sent = []
+
+    async def push(_db, message, *_a, **_k):
+        sent.append(message)
+        return 1
+    monkeypatch.setattr(main, "push_send", push)
+    fake = FakeClaude(anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x")))
+    app = create_app(make_settings(tmp_path, monkeypatch), background_sync=False, claude_client=fake)
+
+    def settle(c, n):
+        c.post("/api/claude", json={}, headers=H)
+        for _ in range(100):
+            if len(fake.asked) >= n and not c.get("/api/claude").json()["writing"]:
+                return
+            time.sleep(0.05)
+        raise AssertionError("still writing")
+
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        settle(c, 1)
+        assert c.get("/api/claude").json()["error"] == "Couldn't reach Claude" and not sent
+        assert len(fake.asked) == 1  # it stops at the first failure
+        fake.answers = [ANSWER]
+        settle(c, 2)
+        months = {m["m"]: m for m in c.get("/api/insights").json()["months"]}
+        assert months["2026-10"]["review"]["headline"] == ANSWER["headline"]
+        assert not sent  # it's 1 AM
+        hour = 9
+        c.post("/api/claude", json={}, headers=H)
+        for _ in range(100):
+            if sent:
+                break
+            time.sleep(0.05)
+        assert [m["title"] for m in sent] == ["Your October recap"]
+        n = len(fake.asked)
+        c.post("/api/insights/note", json={"m": "2026-10", "text": "Moved"}, headers=H)
+        settle(c, n + 1)
+        assert len(sent) == 1 and "October 2026: Moved" in fake.asked[-1]["messages"][0]["content"]
