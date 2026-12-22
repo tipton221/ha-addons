@@ -7,7 +7,8 @@ Net worth for each account on a given day comes from the best source available t
 - YNAB accounts with no Plaid account: YNAB's running balance, or a balance entered by hand
   if that is more recent.
 - Manual accounts (added in the app, for example a 403(b) Plaid can't reach): the most recent
-  balance entered on or before that day.
+  balance entered on or before that day. One converted from YNAB (ynab_convert) is linked to its
+  imported account, whose balance counts until a newer one is entered.
 
 Spending and cash flow use Plaid transactions only. Each category counts as one kind:
 spending, income, saving, debt (loan payments), or transfer (money moving between your own
@@ -171,9 +172,14 @@ def account_series(db: Database, today: date) -> list[dict]:
             # A debt entered by hand existed before its first balance: earlier months carry it back,
             # undoing the loan's payments (less interest) month by month when its terms are known.
             back = loan_terms.get(aid, (0.0, 0.0)) if debt and ms.first else None
+            # An account that came from YNAB keeps its imported history, up to a newer entry.
+            yl = [] if debt else [ynab[y] for y in links.get(aid, []) if y in ynab]
 
-            def value(day, ms=ms, sign=sign, back=back, after=after, terms=loan_terms.get(aid, (0.0, 0.0))):
+            def value(day, ms=ms, sign=sign, back=back, after=after, terms=loan_terms.get(aid, (0.0, 0.0)), yl=yl):
                 m = ms.at(day)
+                ys = [y for y in (s.at(day) for s in yl) if y]
+                if ys and (not m or m[0] < max(y[0] for y in ys)):
+                    return round(sum(y[1] for y in ys), 2), "manual"
                 if m and after and m[0] == ms.days[-1] and day > m[0]:
                     # After the latest balance: its payments since come off, interest goes on.
                     from .loans import roll_forward

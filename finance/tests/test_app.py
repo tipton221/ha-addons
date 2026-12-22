@@ -3068,3 +3068,82 @@ def test_category_counts_match_search(tmp_path, monkeypatch):
         for x in got:
             title = c.get(f"/api/search?category={x['id']}").json()["title"]
             assert title == f"{x['count']} result{'' if x['count'] == 1 else 's'}"
+
+
+def ynab_plan(tmp_path, monkeypatch):
+    """A retirement plan imported from YNAB, with balances entered by hand since, and gains tracked."""
+    settings = make_settings(tmp_path, monkeypatch)
+    db = Database(tmp_path / "finance.db")
+    db.set_kv("inbox_initialized", "1")
+    seed(db, [], accounts=[("chk", "Checking", "depository", 1500.0, 1500.0)])
+    day = lambda n: (D.today() - timedelta(days=n)).isoformat()  # noqa: E731
+    with db.connect() as conn:
+        for aid, name, t in (("ynab:plan", "Test Pension", "otherAsset"), ("ynab:chk", "Old Checking", "checking"),
+                             ("ynab:jar", "Coin Jar", "cash")):
+            conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype) VALUES (?, 'ynab', ?, ?, 'open')",
+                         (aid, name, t))
+        conn.execute("UPDATE accounts SET display_name='Pension Plan', track_returns=1 WHERE account_id='ynab:plan'")
+        conn.execute("INSERT INTO account_links VALUES ('chk', 'ynab:chk')")
+        for i, (aid, n, amt, raw) in enumerate((("ynab:plan", 300, -5000.0, "{}"), ("ynab:plan", 200, -400.0, "{}"),
+                                                ("ynab:plan", 120, -250.0, '{"transfer_account_id": "x"}'),
+                                                ("ynab:chk", 300, -900.0, "{}"), ("ynab:jar", 250, -40.0, "{}"))):
+            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, raw) "
+                         "VALUES ('ynab', ?, ?, ?, 'x', ?, ?)", (f"y{i}", aid, day(n), amt, raw))
+        for n, bal, flow in ((150, 5600, None), (100, 6000, None), (10, 6400, 100)):
+            conn.execute("INSERT INTO manual_balances (account_id, day, balance, flow) VALUES ('ynab:plan', ?, ?, ?)",
+                         (day(n), bal, flow))
+    return settings, db
+
+
+def test_ynab_account_entered_by_hand_is_converted(tmp_path, monkeypatch):
+    from app.ynab_convert import differences, figures
+    settings, db = ynab_plan(tmp_path, monkeypatch)
+    before = figures(db, D.today(), {})
+    with db.connect() as conn:
+        imported = [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY id")]
+    app = create_app(settings, background_sync=False)
+    with db.connect() as conn:
+        new = dict(conn.execute("SELECT * FROM accounts WHERE source='manual'").fetchone())
+        assert (new["name"], new["subtype"], new["track_returns"]) == ("Pension Plan", "retirement", 1)
+        assert conn.execute("SELECT COUNT(*) FROM manual_balances WHERE account_id=?", (new["account_id"],)).fetchone()[0] == 3
+        assert [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY id")] == imported
+        assert conn.execute("SELECT COUNT(*) FROM accounts WHERE source='ynab'").fetchone()[0] == 3
+    # Compared here under the old id. The YNAB transfer still counts as money put in.
+    after = figures(db, D.today(), {new["account_id"]: "ynab:plan"})
+    assert not differences(before, after) and any(k.startswith("ynab:plan") and k.endswith("put_in") for k in after)
+    assert after["ynab:plan 6m put_in"] == 350.0
+    kept = list(tmp_path.glob("finance.db.before-ynab-conversion-*"))
+    assert len(kept) == 1 and kept[0].stat().st_mode & 0o777 == 0o600 and not list(tmp_path.glob("*ynab-trial*"))
+    old = Database(kept[0])
+    assert not differences(before, figures(old, D.today(), {}))
+    create_app(settings, background_sync=False)   # a restart finds nothing left to convert
+    assert len(list(tmp_path.glob("finance.db.before-ynab-conversion-????????-??????"))) == 1
+    with TestClient(app) as c:   # now it can be renamed, and takes a new balance
+        c.cookies.set("finance_session", "tok")
+        aid = new["account_id"]
+        assert c.post("/api/manual-accounts", json={"id": aid, "name": "My Pension", "kind": "retirement"}, headers=H).status_code == 200
+        assert c.post("/api/balances", json={"account_id": aid, "balance": "6500"}, headers=H).status_code == 200
+        a = next(a for a in c.get("/api/insights").json()["networth"]["accounts"] if a["id"] == aid)
+        assert a["name"] == "My Pension" and a["value"] == "$6,500.00" and a["manual"] and "YNAB" not in a["subtitle"]
+        assert c.get("/insights").status_code == 200 and c.get("/compare").status_code == 200
+
+
+def test_ynab_conversion_that_would_change_a_figure_is_not_done(tmp_path, monkeypatch):
+    from app import ynab_convert
+    settings, db = ynab_plan(tmp_path, monkeypatch)
+    real = ynab_convert.convert
+
+    def loses_an_entry(conn, accounts, ids):
+        real(conn, accounts, ids)
+        conn.execute("DELETE FROM manual_balances WHERE balance=6400")
+
+    for broken in (loses_an_entry, lambda *a: 1 / 0):
+        monkeypatch.setattr(ynab_convert, "convert", broken)
+        app = create_app(settings, background_sync=False)
+        with db.connect() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM manual_balances WHERE account_id='ynab:plan'").fetchone()[0] == 3
+            assert not conn.execute("SELECT 1 FROM accounts WHERE source='manual'").fetchone()
+        assert not list(tmp_path.glob("*ynab-trial*")) and not list(tmp_path.glob("*before-ynab*"))
+        with TestClient(app) as c:
+            c.cookies.set("finance_session", "tok")
+            assert any("left as it is" in b for b in c.get("/api/accounts").json()["banners"])

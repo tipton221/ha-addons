@@ -275,7 +275,8 @@ CREATE TABLE IF NOT EXISTS pending_gone (
     gone_at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Which YNAB accounts track the same card or bank account as a Plaid account.
+-- Which YNAB accounts track the same card or bank account as a Plaid account, or hold the older
+-- history of an account entered by hand (plaid_account_id is then its "manual:" id).
 -- More than one is allowed, e.g. when a card was converted and YNAB kept the old account.
 CREATE TABLE IF NOT EXISTS account_links (
     plaid_account_id TEXT NOT NULL,
