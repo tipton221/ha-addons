@@ -2433,8 +2433,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                   "spent": n.get("spent"), "usual": n.get("usual"),
                   "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why"),
                   "breakdown": {
-                      "top": [{**s, "amount": fmt(s["amount"])} for s in b["top"]],
-                      "others": {**b["others"], "amount": fmt(b["others"]["amount"])} if b["others"] else None,
+                      "top": [{**s, "amount": f"${s['amount']:,.0f}"} for s in b["top"]],
+                      "others": {**b["others"], "amount": f"${b['others']['amount']:,.0f}"} if b["others"] else None,
                   } if (b := n.get("breakdown")) else None}
                  for n in observations(flow, cats, now)]
         def cat_rows(m):
