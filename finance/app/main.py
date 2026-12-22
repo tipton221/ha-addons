@@ -44,6 +44,7 @@ from .ledger import (COLORS, categories, category_counts, colors_css, group_by_d
 from . import credits as card_credits
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
+from .ynab_convert import ERROR_KEY as YNAB_CONVERT_ERROR, convert_entered_accounts
 from .ynab_names import apply_ynab_names
 from .webhooks import Verifier
 from .ynab import YNAB
@@ -110,6 +111,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         with db.connect() as conn:
             conn.execute("UPDATE transactions SET reviewed=1 WHERE date < date('now', '-7 day')")
         db.set_kv("inbox_initialized", "1")
+
+    convert_entered_accounts(db, datetime.now(PACIFIC).date())
 
     async def ensure_webhooks() -> None:
         """Give every connection the webhook address (new ones get it from Link). Failures only log:
@@ -1183,6 +1186,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             banners.append("The Cloudflare Access check inside the app is off. Set cf_access_team_domain and cf_access_aud in the options.")
         if plaid is None:
             banners.append("Plaid is not set up. Add the client ID and secret in the options.")
+        if db.get_kv(YNAB_CONVERT_ERROR):
+            banners.append(db.get_kv(YNAB_CONVERT_ERROR))
         return {
             "banners": banners, "plaid_ready": plaid is not None,
             "accounts": accounts, "connections": connections, "ynab": ynab_line,
