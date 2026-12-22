@@ -1,5 +1,5 @@
 name: Finance
-version: "2.2.71"
+version: "2.2.72"
 slug: finance
 description: Personal finance tracker (Plaid), served at its own address through a Cloudflare Tunnel
 arch:

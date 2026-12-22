@@ -2572,9 +2572,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         }
 
     def review_json(r: dict | None, m: str) -> dict | None:
-        """A month's review for the app: Claude's words, and the server's amounts beside them."""
+        """A month's review for the app: Claude's words, and the server's amounts beside them. What to watch
+        is only for this month and the last one: what was ahead of an older month has come and gone."""
         if not r:
             return None
+        recent = m >= (today().replace(day=1) - timedelta(days=1)).isoformat()[:7]
+
         def signed(v):
             return ("+" if v >= 0 else "-") + f"${abs(v):,.0f}"
         compared = (f"{month_reviews.dollars(abs(r['change']))} {'more' if r['change'] >= 0 else 'less'} than usual"
@@ -2585,7 +2588,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "reasons": [{"title": x["title"], "text": x["text"], "change": signed(x["change"]), "over": x["change"] >= 0}
                             for x in r["reasons"]],
                 "other": signed(r["other"]) if abs(r["other"]) >= 1 else None, "other_why": r.get("other_why") or None,
-                "summary": r["summary"] or None, "watch": r["watch"], "partial": r["partial"]}
+                "total": signed(r["change"]), "watch": r["watch"] if recent else [], "partial": r["partial"]}
 
     @app.post("/api/insights/note")
     async def month_note(request: Request):

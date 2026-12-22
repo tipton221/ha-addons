@@ -25,7 +25,7 @@ from .claude import Claude, clean
 from .db import Database
 from .insights import classified
 
-VERSION = "3"          # raised when the prompt or the shape changes: every month is written again
+VERSION = "4"          # raised when the prompt or the shape changes: every month is written again
 BEFORE = 6             # months looked at for what's usual
 MIN_BEFORE = 2         # with fewer months of history there's no usual to compare with
 OTHERS = "Other places"  # a category's usual beyond the merchants that are there most months
@@ -59,10 +59,9 @@ ups and downs both. Each has a title (two to five words, \
 sentence case, no period), text (one or two short sentences: what happened and why it moved the total), and \
 lines (the numbers of every line that belongs to it). Use each line in one reason at most. Leave small ordinary \
 ups and downs out; the app adds an "Everything else" row itself.
-- summary: two or three sentences on the month as a whole, including income and what was left over. Empty for a \
-month still in progress.
-- watch: up to three short sentences on what to expect or keep an eye on next, only from what is given (a cost \
-that will repeat, a yearly bill coming up, something that should now stop). Empty when nothing stands out.
+- watch: up to three short sentences on what to expect next, only from what is given (a cost that will repeat, a \
+yearly bill coming up, something that should now stop). Each names something definite: no "if", no reminders to \
+check something that already has an explanation. Empty when nothing stands out.
 
 Rules:
 - Do no math. The app shows each reason's amount beside it, so leave that total out of the text. You may quote \
@@ -74,14 +73,13 @@ out, or words like "doubled".
 
 SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["headline", "reasons", "summary", "watch"],
+    "required": ["headline", "reasons", "watch"],
     "properties": {
         "headline": {"type": "string"},
         "reasons": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["title", "text", "lines"],
             "properties": {"title": {"type": "string"}, "text": {"type": "string"},
                            "lines": {"type": "array", "items": {"type": "integer"}}}}},
-        "summary": {"type": "string"},
         "watch": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -143,7 +141,8 @@ def compare(by_month: dict[str, list[tuple]], m: str, today: date) -> dict | Non
 
     def line(cat, name):
         return lines.setdefault((cat, name), {"category": cat, "name": name, "now": 0.0, "usual": 0.0, "days": [], "once": False,
-                                              "notes": [], "new": (cat, name) not in seen, "others": None})
+                                              "notes": [], "new": (cat, name) not in seen, "others": None,
+                                              "last": None})
 
     for day, cat, name, amount, once, note in by_month[m]:
         x = line(cat, name)
@@ -181,6 +180,13 @@ def compare(by_month: dict[str, list[tuple]], m: str, today: date) -> dict | Non
             named = [(len(v), sum(v.values()), n) for (c, n), v in shops.items() if c == cat and (c, n) not in paid_back
                      and not lines.get((c, n), {}).get("usual") and 0 < max(v.values()) <= 1.5 * rest]
             x["others"] = [n for *_, n in sorted(named, key=lambda i: (-i[0], -i[1], i[2]))[:4]]
+    # A rent that stopped reads differently when the month before had two of them.
+    paid: dict[tuple, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for k in before:
+        for _, cat, name, amount, *_ in by_month[k]:
+            paid[cat, name][k] += amount
+    for key, x in lines.items():
+        x["last"] = next(((k, v) for k, v in sorted(paid.get(key, {}).items(), reverse=True) if round(v)), None)
     every = list(lines.values())
     spent, usual = sum(x["now"] for x in every), sum(x["usual"] for x in every)
     top = sorted(every, key=lambda x: (-abs(x["now"] - x["usual"]), x["category"], x["name"]))[:MAX_LINES]
@@ -218,6 +224,10 @@ def prompt(c: dict, month: dict | None, noted: dict[str, str], ahead: list[str])
             more = ["the places in this category that change from month to month" + (f", such as {', '.join(n[:40] for n in x['others'])}" if x["others"] else "")]
         if x["new"]:
             more.append("first time at this merchant")
+        if x["last"] and abs(x["last"][1] - x["usual"]) >= 50:
+            more.append(f"{dollars(x['last'][1])} in {month_long(x['last'][0])}")
+        elif x["last"] and not x["days"]:
+            more.append(f"last in {month_long(x['last'][0])}")
         if x["once"]:
             more.append("they marked it as one-time")
         more += [f'note: "{n[:200]}"' for n in x["notes"][:3]]
@@ -275,7 +285,6 @@ def build(out: dict, c: dict, text: str) -> dict | None:
     return {"headline": headline, "reasons": reasons, "other": round(change - sum(r["change"] for r in reasons), 2),
             "spent": round(c["spent"], 2), "usual": round(c["usual"], 2), "change": round(change, 2), "partial": c["partial"],
             "months": len(c["before"]), "other_why": leftover([x for i, x in enumerate(c["lines"], 1) if i not in used]),
-            "summary": "" if c["partial"] else honest(out.get("summary"), given),
             "watch": [w for w in (honest(x, given) for x in (out.get("watch") or [])[:3]) if w]}
 
 
