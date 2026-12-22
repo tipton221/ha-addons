@@ -37,7 +37,7 @@ from .answers import Answers
 from .apns import APNs
 from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
 from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
-from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
+from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations, unusual,
                        spending_rows)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
@@ -2526,18 +2526,22 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         d = insights_data(now)
         nw, flow, cats, inv = d["nw"], d["flow"], d["cats"], d["inv"]
         today_s = now.isoformat()
-        tiles = [{"tone": n["tone"], "badge": n["badge"], "label": n["label"], "value": n["value"], "detail": n["detail"],
-                  "text": bool(n.get("text")),
-                  "color": hex_color(cats[n["cat"]]["color"]) if n.get("cat") in cats else None, "search": n.get("href"),
-                  # A category far from its usual: the amounts to compare, and what drove it.
-                  "category": cats[n["cat"]]["name"] if n.get("cat") in cats else None,
-                  "spent": n.get("spent"), "usual": n.get("usual"),
-                  "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why"),
-                  "breakdown": {
-                      "top": [{**s, "amount": f"${s['amount']:,.0f}"} for s in b["top"]],
-                      "others": {**b["others"], "amount": f"${b['others']['amount']:,.0f}"} if b["others"] else None,
-                  } if (b := n.get("breakdown")) else None}
-                 for n in observations(flow, cats, now)]
+        def tile_json(n):
+            return {"tone": n["tone"], "badge": n["badge"], "label": n["label"], "value": n["value"], "detail": n["detail"],
+                    "text": bool(n.get("text")),
+                    "color": hex_color(cats[n["cat"]]["color"]) if n.get("cat") in cats else None, "search": n.get("href"),
+                    # A category far from its usual: the amounts to compare, and what drove it.
+                    "category": cats[n["cat"]]["name"] if n.get("cat") in cats else None,
+                    "spent": n.get("spent"), "usual": n.get("usual"),
+                    "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why"),
+                    "breakdown": {
+                        "top": [{**s, "amount": f"${s['amount']:,.0f}"} for s in b["top"]],
+                        "others": {**b["others"], "amount": f"${b['others']['amount']:,.0f}"} if b["others"] else None,
+                    } if (b := n.get("breakdown")) else None}
+        tiles = [tile_json(n) for n in observations(flow, cats, now)]
+        shown = range(max(0, len(flow) - 12), len(flow))
+        odd = {flow[i]["m"]: [tile_json(n) for n in unusual(flow, i, cats)] for i in shown}
+
         def cat_rows(m):
             rows = []
             for cid, v in m["cats"].items():
@@ -2550,7 +2554,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         months = [{"m": m["m"], "review": review_json(written.get(m["m"]), m["m"]), "note": noted.get(m["m"]),
                    "label": month_short(m["m"]), "income": m["income"], "spending": m["spending"],
                    "saving": m["saving"], "debt": m["debt"], "kept": m["kept"], "rate": m["rate"],
-                   "search": search_path(m["m"], None), "categories": cat_rows(m)} for m in flow[-12:]]
+                   "search": search_path(m["m"], None), "categories": cat_rows(m), "unusual": odd[m["m"]]} for m in flow[-12:]]
         tracked = {a["id"] for a in inv["accounts"]}
         return {
             "today": today_s, "tiles": tiles,
