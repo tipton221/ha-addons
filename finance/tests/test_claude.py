@@ -15,7 +15,7 @@ from app import ask, reviews
 from app.claude import MODEL, Claude, clean
 from app.db import Database
 from app.insights import monthly
-from app.ledger import list_transactions, resolve
+from app.ledger import list_transactions, resolve, seed_categories
 
 CARD = [("card", "Card A", "credit", 100.0, None)]
 
@@ -220,7 +220,7 @@ def test_review_reaches_the_app(tmp_path, monkeypatch):
     db.set_kv("month_reviews", json.dumps({"2026-10": r | {"sig": "x", "day": "2026-11-20", "note": "{}"}}))
     d = c.get("/api/insights").json()
     v = [x for x in d["months"] if x["m"] == "2026-10"][0]["review"]
-    assert v["compared"] == "$2,310 more than usual" and v["basis"] == "Usual is $1,200, the average of the 3 months before"
+    assert v["compared"] == "$2,310 more than usual" and v["basis"] == "Usual is $1,200, a typical month out of the 3 before it"
     assert [x["change"] for x in v["reasons"]] == ["+$3,300", "-$1,000"] and v["other"] == "+$10"
     assert d["claude"] == {"on": False, "writing": []}
     c.post("/api/claude", json={"insights": False}, headers=H)
@@ -295,6 +295,37 @@ def test_a_large_one_time_purchase_does_not_raise_the_usual(tmp_path):
     got = resolve(db, list_transactions(db, limit=0))
     c = reviews.compare(reviews.entries(db, got), "2026-11", date(2026, 12, 20))
     names = {x["name"]: round(x["usual"], 2) for x in c["every"]}
-    assert c["one_off"] and "Big Van Movers" not in names            # October's movers aren't usual
-    assert names["Old Flat"] == 750 and names["Corner Market"] == 202.5  # three and four of the four months
-    assert "only one of those months" in reviews.prompt(c, None, {}, [])
+    assert not names.get("Big Van Movers")                            # October's movers aren't usual
+    assert names["Old Flat"] == 1000 and names["Corner Market"] == 200 and names["New Flat"] == 0
+
+
+def test_one_or_two_months_do_not_make_it_usual(tmp_path):
+    """Sales that paid money back, furniture bought over two months, and dining places that keep changing."""
+    db = Database(tmp_path / "f.db")
+    rows, n = [], 0
+    def add(day, name, amount, cat):
+        nonlocal n
+        n += 1
+        rows.append((f"t{n}", "card", day, name.upper(), name, amount, 0, cat, "X", 1))
+    months = ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
+    for i, m in enumerate(months):
+        add(f"{m}-01", "Flat Co", 1000, "RENT_AND_UTILITIES")
+        add(f"{m}-09", f"Diner {i}", 150, "FOOD_AND_DRINK")             # a different place every month
+        if m in ("2026-08", "2026-09", "2026-10", "2026-11"):
+            add(f"{m}-05", "Resale Site", -900, "GENERAL_MERCHANDISE")   # most of the months, and still no usual
+        if m in ("2026-10", "2026-11"):
+            add(f"{m}-06", "Sofa Store", 1500, "HOME_IMPROVEMENT")
+            add(f"{m}-07", f"Lamp Shop {i}", 400, "HOME_IMPROVEMENT")
+    seed(db, rows, accounts=CARD)
+    seed_categories(db)
+    c = reviews.compare(reviews.entries(db, resolve(db, list_transactions(db, limit=0))), "2026-12", date(2026, 12, 22))
+    assert c["paid_back"] and round(c["usual"]) == 1150 and round(c["spent"]) == 1150
+    names = {x["name"]: round(x["usual"]) for x in c["every"]}
+    assert not {"Resale Site", "Sofa Store", "Lamp Shop 6"} & {k for k, v in names.items() if v}
+    assert names[reviews.OTHERS] == 150 and names["Diner 7"] == 0        # the total is usual, the place isn't
+    text = reviews.prompt(c, None, {}, [])
+    assert "change from month to month, such as Diner" in text and "paid back more" in text
+    # What no reason covers is named by category. The two dining lines cancel out, so nothing is left.
+    r = reviews.build({"headline": "An ordinary month.", "watch": [], "summary": "",
+                       "reasons": [{"title": "Dining", "text": "", "lines": [1]}]}, c, text)
+    assert abs(r["other"]) == 150 and r["other_why"].endswith("$150")

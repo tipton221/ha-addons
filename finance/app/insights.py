@@ -22,6 +22,7 @@ import bisect
 import calendar
 from collections import defaultdict
 from datetime import date
+from statistics import median
 
 from .db import Database
 
@@ -401,7 +402,8 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
     Each tile: tone (good, bad, or neutral), badge (what the color means, in words), label, value,
     detail, and optionally a category id (for its color dot) and a Search link. A category far from
     its usual also has the two amounts to compare (spent, usual), what drove it (why), and its merchants
-    (breakdown). Transactions left out of averages count in totals but never in what's usual or in a comparison with it."""
+    (breakdown). Transactions left out of averages count in totals but never in what's usual or in a comparison with it. Usual is
+    the middle of the six months before, so one or two unusual months don't change it."""
     tiles = []
     if len(flow) < 2:
         return tiles
@@ -426,7 +428,7 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
         spikes = []
         for cid in last["cats"]:
             spent = _usual(last, cid)
-            usual = sum(_usual(m, cid) for m in before) / len(before)
+            usual = max(0.0, median(_usual(m, cid) for m in before))
             if spent >= 50 and spent > 1.4 * usual + 25:
                 spikes.append((spent - usual, cid, spent, usual))
         for diff, cid, spent, usual in sorted(spikes, reverse=True)[:3]:
@@ -479,7 +481,7 @@ def _extra_tile(done: list[dict], cats: dict[int, dict]) -> dict | None:
     if before:
         drops = []
         for cid in {c for m in before for c in m["cats"]}:
-            usual = sum(_usual(m, cid) for m in before) / len(before)
+            usual = max(0.0, median(_usual(m, cid) for m in before))
             spent = _usual(last, cid)
             cat = cats.get(int(cid)) if cid != "None" else None
             if cat and usual >= 100 and spent < 0.6 * usual:
