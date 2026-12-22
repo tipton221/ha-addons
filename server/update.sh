@@ -41,6 +41,24 @@ if [ -f "$TIMER" ] && [ "$(cat "$TIMER")" != "$WANT_TIMER" ]; then
   systemctl daemon-reload && systemctl restart finance-update.timer
 fi
 
+# An Anthropic API key another app on this server already has (ANTHROPIC_API_KEY in /opt/<app>/env) is
+# used here too, so one key does for both. Copied once: a key removed or replaced in the app stays so.
+KEY_FILE="$BASE/data/claude.key"
+KEY_DONE="$BASE/claude-key-copied"
+if [ -e "$KEY_FILE" ]; then
+  [ -e "$KEY_DONE" ] || touch "$KEY_DONE"
+elif [ ! -e "$KEY_DONE" ]; then
+  KEY=$(cat /opt/*/env 2>/dev/null | sed -n 's/^ANTHROPIC_API_KEY=//p' | head -n 1 | tr -d "\"' \r")
+  if [ -n "$KEY" ]; then
+    rm -f "$KEY_FILE.tmp"
+    if (umask 077 && printf '%s' "$KEY" > "$KEY_FILE.tmp") && mv -f "$KEY_FILE.tmp" "$KEY_FILE"; then
+      touch "$KEY_DONE"
+      echo "Using the Anthropic API key already on this server."
+    fi
+  fi
+  unset KEY
+fi
+
 # What the app shows at the bottom of Accounts: the running version, and an update in progress.
 version_of() { git show "$1:finance/config.yaml" 2>/dev/null | grep -m1 '^version:' | cut -d'"' -f2; }
 report() {  # report STATE RUNNING_REV [TARGET_REV]
