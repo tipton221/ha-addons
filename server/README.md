@@ -14,6 +14,7 @@ The script installs Docker and git, clones this repository to `/opt/finance-serv
 
 - No ports are opened. The container's bundled Cloudflare Tunnel is the only way in, as with the add-on.
 - The database and options live in `/opt/finance-server/data`, which is kept across updates and reruns.
+- If another app on the server already has an Anthropic API key (`ANTHROPIC_API_KEY` in `/opt/<app>/env`), `update.sh` copies it once to `/opt/finance-server/data/claude.key` (readable by root only). A key removed or replaced in the app stays that way.
 - Running `setup.sh` again keeps the data. Each option shows what's saved; Enter keeps it and a single dash clears it. Changing options restarts the app with them.
 
 ## Updates
