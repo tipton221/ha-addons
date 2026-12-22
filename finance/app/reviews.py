@@ -24,9 +24,10 @@ from .claude import Claude, clean
 from .db import Database
 from .insights import classified
 
-VERSION = "1"          # raised when the prompt or the shape changes: every month is written again
+VERSION = "2"          # raised when the prompt or the shape changes: every month is written again
 BEFORE = 6             # months averaged for what's usual
 MIN_BEFORE = 2         # with fewer months of history there's no usual to compare with
+ONE_OFF = 0.1          # a merchant in only one earlier month, at this much of an average month, isn't usual
 MAX_LINES = 70         # the lines that moved the most; the rest go in everything else
 FROM_DAY = 5           # the current month is reviewed from this day on
 SHOWN = 12             # months on Insights
@@ -140,14 +141,22 @@ def compare(by_month: dict[str, list[tuple]], m: str, today: date) -> dict | Non
         x["once"] = x["once"] or once
         if note and note not in x["notes"]:
             x["notes"].append(note)
+    # Movers or a sofa bought in one earlier month would make every month after it look low.
+    typical = sum(e[3] for k in before for e in by_month[k] if not e[4]) / len(before)
+    months_of: dict[tuple, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for k in before:
+        for _, cat, name, amount, once, _ in by_month[k]:
+            if not once:
+                months_of[cat, name][k] += amount
+    one_off = {key for key, per in months_of.items() if len(before) > 2 and len(per) == 1 and max(per.values()) >= ONE_OFF * typical}
     for k in before:
         for day, cat, name, amount, once, _ in by_month[k]:
-            if not once and int(day[8:]) <= upto:
+            if not once and (cat, name) not in one_off and int(day[8:]) <= upto:
                 line(cat, name)["usual"] += amount / len(before)
     every = list(lines.values())
     spent, usual = sum(x["now"] for x in every), sum(x["usual"] for x in every)
     top = sorted(every, key=lambda x: (-abs(x["now"] - x["usual"]), x["category"], x["name"]))[:MAX_LINES]
-    return {"m": m, "partial": partial, "day": upto, "before": before, "spent": spent, "usual": usual,
+    return {"m": m, "partial": partial, "day": upto, "before": before, "one_off": bool(one_off), "spent": spent, "usual": usual,
             "lines": [x for x in top if abs(x["now"] - x["usual"]) >= 1], "every": every}
 
 
@@ -156,7 +165,8 @@ def prompt(c: dict, month: dict | None, noted: dict[str, str], ahead: list[str])
     m, name = c["m"], month_long(c["m"])
     out = [f"Month: {name}" + (f", still in progress (day {c['day']}). Everything usual below covers only days 1 to "
                                f"{c['day']} of the earlier months." if c["partial"] else ""),
-           f"Usual means the average of {len(c['before'])} months: {month_long(c['before'][0])} to {month_long(c['before'][-1])}.",
+           f"Usual means the average of {len(c['before'])} months: {month_long(c['before'][0])} to {month_long(c['before'][-1])}."
+           + (" Large purchases made in only one of those months are left out of it." if c["one_off"] else ""),
            f"Spending: {dollars(c['spent'])}. Usual: {dollars(c['usual'])}. Difference: {dollars(c['spent'] - c['usual'])}."]
     if month and not c["partial"]:
         out.append(f"Income: {dollars(month['income'])}. Debt payments: {dollars(month['debt'])}. Saved or invested: "
@@ -224,7 +234,7 @@ def build(out: dict, c: dict, text: str) -> dict | None:
     change = c["spent"] - c["usual"]
     return {"headline": headline, "reasons": reasons, "other": round(change - sum(r["change"] for r in reasons), 2),
             "spent": round(c["spent"], 2), "usual": round(c["usual"], 2), "change": round(change, 2), "partial": c["partial"],
-            "months": len(c["before"]),
+            "months": len(c["before"]), "one_off": c["one_off"],
             "summary": "" if c["partial"] else honest(out.get("summary"), given),
             "watch": [w for w in (honest(x, given) for x in (out.get("watch") or [])[:3]) if w]}
 
