@@ -2220,6 +2220,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             soon_ = c in card_credits.soon(items)
             # auto: comes on its own (true), has to be used by hand (false), or not said yet (null).
             when = {"auto": None if c.get("auto") is None else bool(c["auto"]), "days_left": c["days_left"]}
+            if charge := c.get("charge"):  # what the credit pays back is on the card, the credit isn't yet
+                when["charged"] = {"on": shortdate(charge["date"]), "amount": money(charge["amount"]),
+                                   "pending": bool(charge["pending"])}
             form = {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"]),
                     "amount_varies": bool(c.get("amount_varies")), "date_varies": bool(c.get("date_varies"))}
             if c["varies"]:  # nothing to use up: what came in this period and this year
@@ -2428,7 +2431,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                   # A category far from its usual: the amounts to compare, and what drove it.
                   "category": cats[n["cat"]]["name"] if n.get("cat") in cats else None,
                   "spent": n.get("spent"), "usual": n.get("usual"),
-                  "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why")}
+                  "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why"),
+                  "breakdown": {
+                      "top": [{**s, "amount": fmt(s["amount"])} for s in b["top"]],
+                      "others": {**b["others"], "amount": fmt(b["others"]["amount"])} if b["others"] else None,
+                  } if (b := n.get("breakdown")) else None}
                  for n in observations(flow, cats, now)]
         def cat_rows(m):
             rows = []

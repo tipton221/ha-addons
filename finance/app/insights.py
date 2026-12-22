@@ -317,7 +317,8 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
     months: dict[str, dict] = {}
     for t, bucket, amount in classified(db, rows):
         m = months.setdefault(t["date"][:7], {"income": 0.0, "spending": 0.0, "saving": 0.0, "debt": 0.0,
-                                              "cats": defaultdict(float), "count": 0, "biggest": [], "once": defaultdict(float)})
+                                              "cats": defaultdict(float), "count": 0, "biggest": [], "once": defaultdict(float),
+                                              "shops": defaultdict(dict)})
         m[bucket] += amount
         if bucket == "spending":
             cid = (t.get("category_info") or {}).get("id")
@@ -325,7 +326,11 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
             m["count"] += 1
             if t.get("no_average"):
                 m["once"][cid] += amount
-            elif amount > 0:
+                continue
+            shop = m["shops"][cid].setdefault(t["display_name"], [0.0, 0])
+            shop[0] += amount
+            shop[1] += 1
+            if amount > 0:
                 m["biggest"].append((amount, t))
     if not months:
         return {"months": []}
@@ -333,7 +338,7 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
     out = []
     for k in keys:
         m = months.get(k) or {"income": 0.0, "spending": 0.0, "saving": 0.0, "debt": 0.0, "cats": {},
-                              "count": 0, "biggest": [], "once": {}}
+                              "count": 0, "biggest": [], "once": {}, "shops": {}}
         kept = m["income"] - m["spending"] - m["debt"]
         big = sorted(m["biggest"], key=lambda x: -x[0])
         by_cat: dict[str, list] = {}
@@ -351,6 +356,9 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
             # Spending marked "leave out of averages", by category: in the totals, not in what's usual.
             "once": {str(c): round(v, 2) for c, v in m["once"].items() if abs(v) >= 0.005},
             "cat_biggest": by_cat,
+            # Each category's merchants, most money first: (name, amount, purchases).
+            "shops": {str(c): sorted(((n, round(a, 2), k) for n, (a, k) in shops.items()), key=lambda x: -x[1])
+                      for c, shops in m["shops"].items()},
         })
     return {"months": out}
 
@@ -375,14 +383,25 @@ def _drivers(m: dict, cid: str, spent: float) -> str:
     return f"Mostly {top[0]['name']}, {fmt(top[0]['amount'])}, and {top[1]['name']}, {fmt(top[1]['amount'])}."
 
 
+def _breakdown(m: dict, cid: str, spent: float) -> dict | None:
+    """Where a category's money went that month: its top merchants, and what the rest adds up to."""
+    shops = [s for s in m.get("shops", {}).get(cid) or [] if s[1] > 0]
+    if not shops:
+        return None
+    top = shops if len(shops) <= 3 else shops[:2]
+    rest = round(spent - sum(s[1] for s in top), 2)
+    return {"top": [{"name": n, "amount": a, "count": k} for n, a, k in top],
+            "others": {"count": len(shops) - len(top), "amount": rest} if len(shops) > len(top) and rest >= 0.5 else None}
+
+
 def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[dict]:
     """Tiles at the top of Insights: this month's spending so far and where it's heading, categories
     well above their usual last month, and how much of the last three months' income was left over.
 
     Each tile: tone (good, bad, or neutral), badge (what the color means, in words), label, value,
     detail, and optionally a category id (for its color dot) and a Search link. A category far from
-    its usual also has the two amounts to compare (spent, usual) and what drove it (why). Transactions
-    left out of averages count in totals but never in what's usual or in a comparison with it."""
+    its usual also has the two amounts to compare (spent, usual), what drove it (why), and its merchants
+    (breakdown). Transactions left out of averages count in totals but never in what's usual or in a comparison with it."""
     tiles = []
     if len(flow) < 2:
         return tiles
@@ -417,6 +436,7 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
                           "label": f"{(cat or {}).get('name', 'Other')} in {calendar.month_name[mo]}",
                           "value": fmt(spent), "detail": _about(usual, _drivers(last, cid, spent)),
                           "spent": round(spent, 2), "usual": round(usual, 2), "why": _drivers(last, cid, spent) or None,
+                          "breakdown": _breakdown(last, cid, spent),
                           "cat": int(cid) if cat else None, "href": href})
     recent = done[-3:]
     income = sum(m["income"] for m in recent)
@@ -468,7 +488,7 @@ def _extra_tile(done: list[dict], cats: dict[int, dict]) -> dict | None:
             diff, cid, spent, usual, cat = max(drops)
             return {"tone": "good", "badge": f"-{fmt(diff)} vs usual", "label": f"{cat['name']} in {calendar.month_name[mo]}",
                     "value": fmt(spent), "detail": _about(usual, ""), "spent": round(spent, 2), "usual": round(usual, 2),
-                    "cat": int(cid), "href": link(cid)}
+                    "breakdown": _breakdown(last, cid, spent), "cat": int(cid), "href": link(cid)}
     named = [(v, cid) for cid, v in last["cats"].items() if cid != "None" and cats.get(int(cid)) and v > 0]
     if named and last["spending"] > 0:
         v, cid = max(named)
