@@ -154,8 +154,9 @@ def _varies(c: dict, today: date, mine: list[dict]) -> dict:
 
 
 def soon(items: list[dict]) -> list[dict]:
-    """Shown credits with money left that end within the reminder window."""
-    return [c for c in items if not c["hidden"] and not c.get("varies") and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
+    """Shown credits with money left that end within the reminder window. Not ones that come on their
+    own: there's nothing to do about those."""
+    return [c for c in items if not c["hidden"] and not c.get("varies") and not c.get("auto") and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
 
 
 def takeover_target(credits: list[dict], bill: dict, rows: list[dict]) -> dict | None:

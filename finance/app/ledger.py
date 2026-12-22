@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from .bills import bill_matches, bill_series, bill_status, normalize
+from .bills import bill_matches, bill_series, bill_status, has_key, normalize
 from .db import Database
 
 import re
@@ -148,6 +148,8 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
     # Payments one account shows and the other doesn't yet (counted as posted for up to 7 days).
     from .transit import in_transit, pacific_today
     transit = {i["id"]: i for i in in_transit(db, today or pacific_today())["items"] if not i["late"]}
+    # Which bills a merchant could belong to, worked out once per merchant rather than per transaction.
+    could_be: dict[str, list[dict]] = {}
     for t in txns:
         t["in_transit"] = transit.get(t["id"]) if t.get("source", "plaid") == "plaid" else None
         key = merchant_key(t)
@@ -169,7 +171,9 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
         elif t.get("bill_id") is None and not t["transfer"] and t["amount"] != 0:
             amount, income = abs(t["amount"]), t["amount"] < 0
             d = date.fromisoformat(t["date"])
-            for b in bills:
+            if key not in could_be:
+                could_be[key] = [b for b in bills if has_key(b, key)]
+            for b in could_be[key]:
                 if b.get("archived_on") and t["date"] > b["archived_on"]:
                     continue  # archived: keeps tagging old charges, not new ones
                 if (b["kind"] == "income") == income and bill_matches(b, key, amount, d, series.get(b["id"])):
@@ -201,8 +205,9 @@ def tip_info(t: dict) -> tuple[dict | None, float | None]:
 
 def list_transactions(db: Database, *, reviewed: bool | None = None, account: str | list[str] | None = None,
                       before: tuple[str, str] | None = None, limit: int = 60,
-                      where: str = "", params: tuple = ()) -> list[dict]:
-    """Plaid transactions, newest first, with account and institution columns."""
+                      where: str = "", params: tuple = (), raw: bool = False) -> list[dict]:
+    """Plaid transactions, newest first, with account and institution columns. raw adds Plaid's whole
+    record, which only a transaction's own page needs."""
     clauses, args = ["t.source = 'plaid'"], []
     if reviewed is not None:
         clauses.append("t.reviewed = ?")
@@ -217,7 +222,8 @@ def list_transactions(db: Database, *, reviewed: bool | None = None, account: st
     if where:
         clauses.append(where)
         args += list(params)
-    sql = ("SELECT t.rowid AS rid, t.*, a.name AS account_name, a.display_name AS account_display_name, "
+    columns = ", ".join(f"t.{c}" for c in db.txn_columns + (["raw"] if raw else []))
+    sql = (f"SELECT t.rowid AS rid, {columns}, a.name AS account_name, a.display_name AS account_display_name, "
            "a.mask, a.type AS account_type, COALESCE(p.institution, a.bank_name) AS institution FROM transactions t "
            "LEFT JOIN accounts a ON a.account_id = t.account_id "
            "LEFT JOIN plaid_items p ON a.item_id = p.item_id "
