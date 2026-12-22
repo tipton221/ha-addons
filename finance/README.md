@@ -42,6 +42,13 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.69:
+
+- Month reviews on Insights: Claude groups what changed in a month into a few reasons. The server compares the month with the average of up to six before it and does all the math; a reason's amount is the sum of its own lines, and a sentence with an amount Claude wasn't given is dropped. A note on a month ("Moved") is used as evidence. The current month is compared with the same days of earlier months, once a day. Last month's review sends one notification when it's ready.
+- Search in plain words (`/api/search/ask`): Claude turns a question into the filters Search already has. It gets the question and the names of categories and accounts, never a transaction.
+- Both need an Anthropic API key, entered in the app and kept in its own file (`/data/claude.key`), outside the database and its backup download. Without one, nothing is sent and nothing else changes. Each has a switch, and nothing more is asked in a month once spending on Claude reaches $10.
+- Search takes several words at once: `uber | lyft` finds either.
+
 Version 2.2.68:
 
 - A card credit that comes on its own says when the charge it pays back is on the card (`charged`), pending or posted, while the credit itself hasn't posted.

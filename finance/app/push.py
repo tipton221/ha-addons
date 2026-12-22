@@ -135,11 +135,11 @@ def money(v: float) -> str:
     return f"${abs(v):,.2f}"
 
 
-KINDS = ("transactions", "connections", "credits", "prices")
+KINDS = ("transactions", "connections", "credits", "prices", "recap")
 
 
 def kinds(db: Database) -> dict[str, bool]:
-    """Which kinds of notification are on (all four unless turned off). Kept on the server, so a
+    """Which kinds of notification are on (all of them unless turned off). Kept on the server, so a
     switch applies to every device."""
     try:
         saved = json.loads(db.get_kv("push_kinds") or "{}")

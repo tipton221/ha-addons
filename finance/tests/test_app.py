@@ -2161,10 +2161,10 @@ def test_accounts_json_for_the_native_app(tmp_path, monkeypatch):
         assert a["worth"] == "-$40.00" and a["connection"] == "i1" and a["institution"] == "Acme" and a["in_net_worth"]
         assert c.post("/api/accounts/k1/net-worth", json={"include": False}, headers=H).status_code == 200
         assert c.get("/api/accounts").json()["accounts"][0]["in_net_worth"] is False
-        # The four notification switches: all on at first, changed one at a time, leaving the rest alone.
-        assert d["notifications"] == {"transactions": True, "connections": True, "credits": True, "prices": True}
+        # The notification switches: all on at first, changed one at a time, leaving the rest alone.
+        assert d["notifications"] == {"transactions": True, "connections": True, "credits": True, "prices": True, "recap": True}
         r = c.post("/api/push/settings", json={"kinds": {"credits": False, "nonsense": False}}, headers=H).json()
-        assert r["kinds"] == {"transactions": True, "connections": True, "credits": False, "prices": True}
+        assert r["kinds"] == {"transactions": True, "connections": True, "credits": False, "prices": True, "recap": True}
         d = c.get("/api/accounts").json()
         assert d["notifications"]["credits"] is False and d["push_clear_others"] is False
         page = c.get("/link?link=connect").text  # Plaid alone, for the native sheet: no tab bar

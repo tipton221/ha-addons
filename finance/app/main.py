@@ -41,7 +41,8 @@ from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL
                        spending_rows)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
-from . import credits as card_credits
+from . import ask as plain_search, credits as card_credits, reviews as month_reviews
+from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
 from .webhooks import Verifier
@@ -87,7 +88,7 @@ def shortdate(d: str | None, today: datetime | None = None) -> str:
 
 
 def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
-               background_sync: bool = True) -> FastAPI:
+               background_sync: bool = True, claude_client=None) -> FastAPI:
     settings = settings or load_settings()
     db = Database(settings.data_dir / "finance.db")
     sessions = Sessions(db, settings)
@@ -97,7 +98,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     cf_access = CloudflareAccess(settings)
     plaid = plaid or (Plaid(settings) if settings.plaid_configured else None)
     sync_lock = asyncio.Lock()
-    answers = Answers(lambda: (db.version(), today(), update_stamp()))
+    claude = Claude(db, settings.data_dir / "claude.key", lambda: today().isoformat()[:7], claude_client)
+    reviews = month_reviews.Reviews(db, claude)
+    answers = Answers(lambda: (db.version(), today(), update_stamp(), reviews.stamp()))
 
     seed_categories(db)
     with db.connect() as conn:
@@ -155,7 +158,63 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         except Exception:
             log.exception("Push notification failed")
         await warm()
+        keep_task(asyncio.create_task(write_reviews()))
         return sent
+
+    review_lock = asyncio.Lock()
+
+    def review_jobs() -> list[dict]:
+        rows, now = history(), today()
+        return reviews.due(month_reviews.entries(db, rows), monthly(db, rows, now)["months"], now, coming_up(now))
+
+    def coming_up(now: date) -> list[str]:
+        """What a review may say to expect: bills that aren't monthly due in the next 45 days, and bills
+        that charged a new price."""
+        out = []
+        for b in bill_status(db, now):
+            if b["kind"] == "income" or not b["active"] or b["stale"] or b["archived_on"]:
+                continue
+            if step_months(b["cadence"]) > 1 and 0 <= (b["next_due"] - now).days <= 45:
+                out.append(f"{b['name']}, a bill that isn't monthly, ${b['amount']:,.0f} due {b['next_due']:%B} {b['next_due'].day}")
+            if b.get("price_change"):
+                out.append(f"{b['name']} went from ${b['price_change']['from']:,.0f} to ${b['price_change']['to']:,.0f}")
+        return out
+
+    async def notify_recap() -> int:
+        """Once, in the first week of a month and not before 9 AM: last month's review is ready."""
+        now = datetime.now(PACIFIC)
+        m = (now.date().replace(day=1) - timedelta(days=1)).isoformat()[:7]
+        review = month_reviews.saved(db).get(m)
+        if (now.day > 7 or now.hour < 9 or not review or review["partial"] or (db.get_kv("recap_told") or "") >= m):
+            return 0
+        db.set_kv("recap_told", m)
+        if not push_kinds(db)["recap"]:
+            return 0
+        return await notify({"title": f"Your {calendar.month_name[int(m[5:])]} recap", "body": review["headline"],
+                             "badge": inbox_count() + account_issues(), "url": "/insights"})
+
+    async def write_reviews() -> int:
+        """Have Claude write the months that are new or changed, one at a time. Returns how many it answered."""
+        done = 0
+        async with review_lock:
+            if not claude.ready("insights"):
+                return 0
+            try:
+                jobs = await run_in_threadpool(review_jobs)
+                reviews.writing = {j["m"] for j in jobs}
+                for job in jobs:
+                    if not claude.ready("insights") or not await reviews.write(job, today().isoformat()):
+                        break  # over the limit, switched off, or Claude can't be reached
+                    reviews.writing.discard(job["m"])
+                    done += 1
+                await notify_recap()
+            except Exception:
+                log.exception("Couldn't write the month reviews")
+            finally:
+                reviews.writing = set()
+        if done:
+            await warm()
+        return done
 
     running: set[asyncio.Task] = set()
 
@@ -1801,10 +1860,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     continue
                 rows = [t for t in rows if sign * (abs(t["amount"]) - bound) >= 0]
         if q.get("q"):
-            needle = q["q"].lower()
-            rows = [t for t in rows if needle in " ".join(
-                [t["display_name"], t["name"] or "", t["merchant"] or "", t["note"] or "",
-                 t["bill"]["name"] if t["bill"] else ""]).lower()]
+            needles = [n.strip() for n in q["q"].lower().split("|") if n.strip()]  # "uber | lyft": either one
+            def has(t):
+                text = " ".join([t["display_name"], t["name"] or "", t["merchant"] or "", t["note"] or "",
+                                 t["bill"]["name"] if t["bill"] else ""]).lower()
+                return any(n in text for n in needles)
+            rows = [t for t in rows if has(t)] if needles else rows
         cats = q.get("category") or []
         if isinstance(cats, str):
             cats = [cats]
@@ -1909,8 +1970,48 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                          for a in c["accounts"] if a["visibility"] != "archived"],
             "categories": [{"id": cat["id"], "name": cat["name"], "color": hex_color(cat.get("color"))} for cat in c["categories"]],
             "years": [y["n"] for y in c["quick"]["years"]],
-            "export_query": c["export_query"],
+            "export_query": c["export_query"], "ask": claude.ready("search"),
         }
+
+    @app.post("/api/search/ask")
+    async def search_ask(request: Request):
+        """A question in plain words, answered with Search's own filters (query) and a line saying what
+        they show (say). found is false when filters can't answer it."""
+        question = " ".join(str((await request.json()).get("text") or "").split())[:300]
+        if not question:
+            raise HTTPException(400, "Type a question first")
+        if not claude.ready("search"):
+            raise HTTPException(400, "Asking Claude is off, or this month's limit is used up. See Settings, Claude.")
+        found = await plain_search.ask(claude, question, today(), categories(db),
+                                       [a for a in plaid_accounts() if a["visibility"] != "archived"], month_reviews.notes(db))
+        if found is None:
+            raise HTTPException(502, f"{claude.last_error or 'Claude did not answer'}. Try again in a minute.")
+        return found
+
+    # ---------- Claude: the key, the switches and the spending ----------
+
+    @app.get("/api/claude")
+    async def claude_status():
+        used = claude.usage()
+        return {"configured": claude.configured, "model": MODEL_NAME, "settings": claude.settings(),
+                "used": money(sum(used.values())), "limit": f"${MONTHLY_LIMIT:,.0f}",
+                "pct": min(100.0, round(100 * sum(used.values()) / MONTHLY_LIMIT, 1)),
+                "by": {k: money(v) for k, v in used.items()}, "error": claude.last_error, "writing": len(reviews.writing)}
+
+    @app.post("/api/claude")
+    async def claude_settings(request: Request):
+        claude.set_settings(await request.json())
+        keep_task(asyncio.create_task(write_reviews()))
+        return await claude_status()
+
+    @app.post("/api/claude/key")
+    async def claude_key(request: Request):
+        """Save the API key once Anthropic accepts it, or remove it (empty). It is never sent back."""
+        problem = await claude.set_key(str((await request.json()).get("key") or "").strip())
+        if problem:
+            raise HTTPException(400, problem)
+        keep_task(asyncio.create_task(write_reviews()))
+        return await claude_status()
 
     @app.get("/export.csv")
     async def export_csv(request: Request):
@@ -2444,12 +2545,16 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 rows.append({"id": int(cid) if c else None, "name": c["name"] if c else "Other",
                              "color": hex_color(c["color"] if c else None), "value": v, "search": search_path(m["m"], cid)})
             return sorted(rows, key=lambda r: -r["value"])
-        months = [{"m": m["m"], "label": month_short(m["m"]), "income": m["income"], "spending": m["spending"],
+        written = month_reviews.saved(db) if claude.settings()["insights"] else {}
+        noted = month_reviews.notes(db)
+        months = [{"m": m["m"], "review": review_json(written.get(m["m"]), m["m"]), "note": noted.get(m["m"]),
+                   "label": month_short(m["m"]), "income": m["income"], "spending": m["spending"],
                    "saving": m["saving"], "debt": m["debt"], "kept": m["kept"], "rate": m["rate"],
                    "search": search_path(m["m"], None), "categories": cat_rows(m)} for m in flow[-12:]]
         tracked = {a["id"] for a in inv["accounts"]}
         return {
             "today": today_s, "tiles": tiles,
+            "claude": {"on": claude.ready("insights"), "writing": sorted(reviews.writing)},
             "networth": {
                 "now": nw["now"], "points": [{"m": p["m"], "net": p["net"], "assets": p["assets"], "debts": p["debts"]}
                                              for p in nw["points"]],
@@ -2465,6 +2570,38 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "manual_kinds": [{"id": k, "label": label + (" (debt)" if k in MANUAL_DEBTS else "")}
                              for k, label in MANUAL_KINDS.items()],
         }
+
+    def review_json(r: dict | None, m: str) -> dict | None:
+        """A month's review for the app: Claude's words, and the server's amounts beside them."""
+        if not r:
+            return None
+        def signed(v):
+            return ("+" if v >= 0 else "-") + f"${abs(v):,.0f}"
+        compared = (f"{month_reviews.dollars(abs(r['change']))} {'more' if r['change'] >= 0 else 'less'} than usual"
+                    + (f" by {calendar.month_name[int(m[5:])]} {int(r['day'][8:])}" if r["partial"] else ""))
+        return {"headline": r["headline"], "compared": compared, "over": r["change"] >= 0,
+                "basis": f"Usual is {month_reviews.dollars(r['usual'])}, the average of the {r['months']} months before"
+                         + (" up to the same day" if r["partial"] else ""),
+                "reasons": [{"title": x["title"], "text": x["text"], "change": signed(x["change"]), "over": x["change"] >= 0}
+                            for x in r["reasons"]],
+                "other": signed(r["other"]) if abs(r["other"]) >= 1 else None,
+                "summary": r["summary"] or None, "watch": r["watch"], "partial": r["partial"]}
+
+    @app.post("/api/insights/note")
+    async def month_note(request: Request):
+        """What was going on in a month, in the owner's words. Reviews of that month and the ones it
+        affects are written again with it."""
+        body = await request.json()
+        m = str(body.get("m") or "")
+        try:
+            date.fromisoformat(m + "-01")
+        except ValueError:
+            raise HTTPException(400, "Month must look like 2026-11")
+        month_reviews.set_note(db, m, " ".join(str(body.get("text") or "").split())[:300])
+        if claude.ready("insights") and m in month_reviews.saved(db):
+            reviews.writing = reviews.writing | {m}  # so the app shows it's on its way
+        keep_task(asyncio.create_task(write_reviews()))
+        return {"ok": True}
 
     @app.get("/api/insights/spending", response_class=HTMLResponse)
     async def month_spending(request: Request, m: str, format: str = ""):
@@ -2885,8 +3022,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/push/settings")
     async def push_settings(request: Request):
-        """clear_others, and kinds: any of the four notification switches (transactions, connections,
-        credits, prices). Only what is sent changes."""
+        """clear_others, and kinds: any of the notification switches (transactions, connections,
+        credits, prices, recap). Only what is sent changes."""
         body = await request.json()
         if "clear_others" in body:
             db.set_kv("push_clear_others", "1" if body.get("clear_others") else "0")
