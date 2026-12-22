@@ -4,6 +4,7 @@ which Home Assistant includes in its backups. It never goes into git."""
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -295,6 +296,17 @@ class Database:
             conn.executescript(SCHEMA)
             self._add_columns(conn)
             self._revision_triggers(conn)
+            # Every transaction column but raw (Plaid's whole record, most of each row's size), for lists.
+            self.txn_columns = [r[1] for r in conn.execute("PRAGMA table_info(transactions)") if r[1] != "raw"]
+        # Stays open, only to notice changes other connections make (version).
+        self._watch = sqlite3.connect(self.path, check_same_thread=False)
+        self._watch_lock = threading.Lock()
+
+    def version(self) -> int:
+        """A number that changes whenever anything in the database does, so a finished answer can be
+        reused until then."""
+        with self._watch_lock:
+            return self._watch.execute("PRAGMA data_version").fetchone()[0]
 
     @staticmethod
     def _revision_triggers(conn: sqlite3.Connection) -> None:
@@ -326,9 +338,10 @@ class Database:
                 ("refund_id", "TEXT"),       # the refund that came ('manual' when marked received by hand)
                 ("refund_late", "INTEGER"),  # 1 once it went back to the inbox for a refund that didn't come
                 ("credit_id", "INTEGER"),    # NULL: matched by rule; 0: not a card credit; >0: this credit
+                ("no_average", "INTEGER"),   # 1: left out of averages (a one-time bonus, an odd charge)
             ],
             "pending_gone": [
-                ("refund_due", "TEXT"),
+                ("refund_due", "TEXT"), ("no_average", "INTEGER"),
             ],
             "loans": [
                 ("original", "REAL"),        # amount borrowed, for the paid-off progress bar
@@ -368,6 +381,7 @@ class Database:
                 ("key_amount", "REAL"),                     # that bill's amount, matched with its tolerance
                 ("amount_varies", "INTEGER NOT NULL DEFAULT 0"),  # no set amount: totals what came in
                 ("date_varies", "INTEGER NOT NULL DEFAULT 0"),    # no set period: totals this month and year
+                ("auto", "INTEGER"),                        # 1: comes on its own (a subscription); 0: has to be used; NULL: not said
             ],
             "credit_marks": [
                 ("used", "REAL"),            # how much is used so far, entered by hand; NULL: all of it

@@ -317,13 +317,15 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
     months: dict[str, dict] = {}
     for t, bucket, amount in classified(db, rows):
         m = months.setdefault(t["date"][:7], {"income": 0.0, "spending": 0.0, "saving": 0.0, "debt": 0.0,
-                                              "cats": defaultdict(float), "count": 0, "biggest": []})
+                                              "cats": defaultdict(float), "count": 0, "biggest": [], "once": defaultdict(float)})
         m[bucket] += amount
         if bucket == "spending":
             cid = (t.get("category_info") or {}).get("id")
             m["cats"][cid] += amount
             m["count"] += 1
-            if amount > 0:
+            if t.get("no_average"):
+                m["once"][cid] += amount
+            elif amount > 0:
                 m["biggest"].append((amount, t))
     if not months:
         return {"months": []}
@@ -331,18 +333,46 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
     out = []
     for k in keys:
         m = months.get(k) or {"income": 0.0, "spending": 0.0, "saving": 0.0, "debt": 0.0, "cats": {},
-                              "count": 0, "biggest": []}
+                              "count": 0, "biggest": [], "once": {}}
         kept = m["income"] - m["spending"] - m["debt"]
-        big = sorted(m["biggest"], key=lambda x: -x[0])[:3]
+        big = sorted(m["biggest"], key=lambda x: -x[0])
+        by_cat: dict[str, list] = {}
+        for a, t in big:
+            top = by_cat.setdefault(str((t.get("category_info") or {}).get("id")), [])
+            if len(top) < 2:
+                top.append({"name": t["display_name"], "amount": round(a, 2)})
         out.append({
             "m": k, "income": round(m["income"], 2), "spending": round(m["spending"], 2),
             "saving": round(m["saving"], 2), "debt": round(m["debt"], 2), "kept": round(kept, 2),
             "rate": round(100 * kept / m["income"]) if m["income"] > 0 else None,
             "cats": {str(c): round(v, 2) for c, v in m["cats"].items() if abs(v) >= 0.005},
             "biggest": [{"name": t["display_name"], "amount": round(a, 2), "date": t["date"],
-                         "cat": (t.get("category_info") or {}).get("id")} for a, t in big],
+                         "cat": (t.get("category_info") or {}).get("id")} for a, t in big[:3]],
+            # Spending marked "leave out of averages", by category: in the totals, not in what's usual.
+            "once": {str(c): round(v, 2) for c, v in m["once"].items() if abs(v) >= 0.005},
+            "cat_biggest": by_cat,
         })
     return {"months": out}
+
+
+def _usual(m: dict, cid: str | None = None) -> float:
+    """A month's spending (all of it, or one category's) without what's left out of averages."""
+    if cid is None:
+        return m["spending"] - sum(m.get("once", {}).values())
+    return m["cats"].get(cid, 0) - m.get("once", {}).get(cid, 0)
+
+
+def _drivers(m: dict, cid: str, spent: float) -> str:
+    """What made up most of a category that month: "Mostly Shop A $340 and Shop B $120." Nothing when
+    it was many small purchases."""
+    top = m.get("cat_biggest", {}).get(cid) or []
+    if not top or spent <= 0 or sum(t["amount"] for t in top) < 0.4 * spent:
+        return ""
+    if top[0]["amount"] >= 0.6 * spent or len(top) == 1:
+        return f"Mostly {top[0]['name']}, {fmt(top[0]['amount'])}."
+    if top[0]["name"] == top[1]["name"]:
+        return f"Mostly {top[0]['name']}, {fmt(top[0]['amount'])} and {fmt(top[1]['amount'])}."
+    return f"Mostly {top[0]['name']}, {fmt(top[0]['amount'])}, and {top[1]['name']}, {fmt(top[1]['amount'])}."
 
 
 def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[dict]:
@@ -350,18 +380,21 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
     well above their usual last month, and how much of the last three months' income was left over.
 
     Each tile: tone (good, bad, or neutral), badge (what the color means, in words), label, value,
-    detail, and optionally a category id (for its color dot) and a Search link."""
+    detail, and optionally a category id (for its color dot) and a Search link. A category far from
+    its usual also has the two amounts to compare (spent, usual) and what drove it (why). Transactions
+    left out of averages count in totals but never in what's usual or in a comparison with it."""
     tiles = []
     if len(flow) < 2:
         return tiles
     current, done = flow[-1], flow[:-1]
-    full = [m for m in done[-6:] if m["spending"] > 0]
+    full = [m for m in done[-6:] if _usual(m) > 0]
     this_month = calendar.month_name[today.month]
     if full and today.day >= 5:
-        avg = sum(m["spending"] for m in full) / len(full)
+        avg = sum(_usual(m) for m in full) / len(full)
         days = calendar.monthrange(today.year, today.month)[1]
-        projected = current["spending"] / today.day * days
-        diff = projected - avg
+        pace = _usual(current) / today.day * days
+        projected = pace + current["spending"] - _usual(current)  # one-time spending isn't repeated
+        diff = pace - avg
         tone = "bad" if diff > 0.1 * avg else "good" if diff < -0.1 * avg else "neutral"
         tiles.append({"tone": tone, "badge": {"bad": "Above usual", "good": "Below usual", "neutral": "Near usual"}[tone],
                       "label": f"{this_month} spending so far", "value": fmt(current["spending"]),
@@ -372,8 +405,9 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
         y, mo = int(last["m"][:4]), int(last["m"][5:])
         end = calendar.monthrange(y, mo)[1]
         spikes = []
-        for cid, spent in last["cats"].items():
-            usual = sum(m["cats"].get(cid, 0) for m in before) / len(before)
+        for cid in last["cats"]:
+            spent = _usual(last, cid)
+            usual = sum(_usual(m, cid) for m in before) / len(before)
             if spent >= 50 and spent > 1.4 * usual + 25:
                 spikes.append((spent - usual, cid, spent, usual))
         for diff, cid, spent, usual in sorted(spikes, reverse=True)[:3]:
@@ -381,7 +415,8 @@ def observations(flow: list[dict], cats: dict[int, dict], today: date) -> list[d
             href = f"/search?start={last['m']}-01&end={last['m']}-{end:02d}" + (f"&category={cid}" if cat else "")
             tiles.append({"tone": "bad", "badge": f"+{fmt(diff)} vs usual",
                           "label": f"{(cat or {}).get('name', 'Other')} in {calendar.month_name[mo]}",
-                          "value": fmt(spent), "detail": f"Usually about {fmt(usual)} a month. Tap to see the transactions.",
+                          "value": fmt(spent), "detail": _about(usual, _drivers(last, cid, spent)),
+                          "spent": round(spent, 2), "usual": round(usual, 2), "why": _drivers(last, cid, spent) or None,
                           "cat": int(cid) if cat else None, "href": href})
     recent = done[-3:]
     income = sum(m["income"] for m in recent)
@@ -424,24 +459,30 @@ def _extra_tile(done: list[dict], cats: dict[int, dict]) -> dict | None:
     if before:
         drops = []
         for cid in {c for m in before for c in m["cats"]}:
-            usual = sum(m["cats"].get(cid, 0) for m in before) / len(before)
-            spent = last["cats"].get(cid, 0)
+            usual = sum(_usual(m, cid) for m in before) / len(before)
+            spent = _usual(last, cid)
             cat = cats.get(int(cid)) if cid != "None" else None
             if cat and usual >= 100 and spent < 0.6 * usual:
                 drops.append((usual - spent, cid, spent, usual, cat))
         if drops:
             diff, cid, spent, usual, cat = max(drops)
             return {"tone": "good", "badge": f"-{fmt(diff)} vs usual", "label": f"{cat['name']} in {calendar.month_name[mo]}",
-                    "value": fmt(spent), "detail": f"Usually about {fmt(usual)} a month. Tap to see the transactions.",
+                    "value": fmt(spent), "detail": _about(usual, ""), "spent": round(spent, 2), "usual": round(usual, 2),
                     "cat": int(cid), "href": link(cid)}
     named = [(v, cid) for cid, v in last["cats"].items() if cid != "None" and cats.get(int(cid)) and v > 0]
     if named and last["spending"] > 0:
         v, cid = max(named)
         cat = cats[int(cid)]
         return {"tone": "neutral", "badge": "Top category", "label": f"{cat['name']} in {calendar.month_name[mo]}",
-                "value": fmt(v), "detail": f"{round(100 * v / last['spending'])}% of {calendar.month_name[mo]}'s spending. "
-                                           "Tap to see the transactions.", "cat": int(cid), "href": link(cid)}
+                "value": fmt(v), "detail": f"{round(100 * v / last['spending'])}% of {calendar.month_name[mo]}'s spending.",
+                "cat": int(cid), "href": link(cid)}
     return None
+
+
+def _about(usual: float, why: str) -> str:
+    """The line under a category that's far from its usual."""
+    text = f"Usually about {fmt(usual)} a month." if usual >= 1 else "Nothing here in a usual month."
+    return f"{text} {why}".strip()
 
 
 def fmt(v: float) -> str:

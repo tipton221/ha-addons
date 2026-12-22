@@ -149,7 +149,7 @@ def detect(db: Database, today: date | None = None) -> list[Candidate]:
     with db.connect() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT date, name, merchant, amount, category, category_detail FROM transactions "
-            "WHERE source='plaid' AND pending=0 AND amount > 0 ORDER BY date")]
+            "WHERE source='plaid' AND pending=0 AND amount > 0 AND no_average IS NOT 1 ORDER BY date")]
     groups: dict[str, list[dict]] = {}
     for t in rows:
         if t["category"] in SKIP_PRIMARY or t["category"] in SKIP_PRIMARY_SPENDING or t["category_detail"] in SKIP_DETAIL:
@@ -216,49 +216,62 @@ def bill_status(db: Database, today: date | None = None) -> list[dict]:
     bills, or merchant rules change (the database revision) or the day changes."""
     today = today or date.today()
     key = (str(db.path), db.revision(), today)
-    if key not in _status_cache:
-        _status_cache.clear()
-        _status_cache[key] = _bill_status(db, today)
-    return [dict(b) for b in _status_cache[key]]
+    found = _status_cache.get(key)
+    if found is None:
+        found = _bill_status(db, today)
+        _status_cache.clear()  # held in found too: another thread may clear it meanwhile
+        _status_cache[key] = found
+    return [dict(b) for b in found]
 
 
 def _bill_status(db: Database, today: date) -> list[dict]:
     with db.connect() as conn:
         bills = [dict(r) for r in conn.execute("SELECT * FROM bills ORDER BY name COLLATE NOCASE")]
         rows = [dict(r) for r in conn.execute(
-            "SELECT merchant, name, date, amount, account_id, bill_id FROM transactions "
+            "SELECT merchant, name, date, amount, account_id, bill_id, no_average FROM transactions "
             "WHERE source='plaid' AND amount != 0 ORDER BY date DESC")]
     learned: dict[int, set[str]] = {}
-    for r in rows:
+    by_key: dict[str, list[int]] = {}   # merchant key -> its rows' positions
+    by_bill: dict[int, list[int]] = {}  # rows set to a bill by hand
+    for i, r in enumerate(rows):
         r["key"] = normalize(r["merchant"] or r["name"])  # once per row, not once per bill
-        if r["bill_id"] and r["key"]:
-            learned.setdefault(r["bill_id"], set()).add(r["key"])
+        by_key.setdefault(r["key"], []).append(i)
+        if r["bill_id"]:
+            by_bill.setdefault(r["bill_id"], []).append(i)
+            if r["key"]:
+                learned.setdefault(r["bill_id"], set()).add(r["key"])
     for b in bills:
         # What a charge's bank merchant must contain: the bill's match text, plus the merchant of every
         # transaction you set to this bill yourself (so its other charges get the tag too).
         b["keys"] = tuple(sorted({b["match"]} - {""} | learned.get(b["id"], set())))
         income = b.get("kind") == "income"
-        # (merchant key, date, amount as a positive number, account). Income bills look at money in.
-        # A transaction marked "not a bill" or set to another bill is skipped; one set to this bill always counts.
-        charges = [(b["keys"][0] if r["bill_id"] == b["id"] and b["keys"] else r["key"],
-                    r["date"], abs(r["amount"]), r["account_id"]) for r in rows
+        # The bill's own rows, newest first: its merchants', plus the ones set to it by hand.
+        mine = sorted({i for k, at in by_key.items() if b["keys"] and has_key(b, k) for i in at}
+                      | (set(by_bill.get(b["id"], ())) if b["keys"] else set()))
+        # (merchant key, date, amount as a positive number, account, left out of averages, set by hand). Income bills
+        # look at money in. A transaction marked "not a bill" or set to another bill is skipped; one set
+        # to this bill always counts.
+        charges = [(b["keys"][0] if r["bill_id"] == b["id"] else r["key"],
+                    r["date"], abs(r["amount"]), r["account_id"], bool(r["no_average"]),
+                    r["bill_id"] == b["id"]) for r in (rows[i] for i in mine)
                    if (r["amount"] < 0) == income and (r["bill_id"] is None or r["bill_id"] == b["id"])]
         if b.get("varies"):
             # Varying bills (utilities): any charge from the merchant counts, and the expected
             # amount is the average of the most recent ones.
-            hits = [c for c in charges if has_key(b, c[0])][:VARIES_SAMPLES]
-            hit = hits[0] if hits else None
+            # (leaving out ones marked "leave out of averages", such as a one-time bonus).
+            hits = [c for c in charges if not c[4]][:VARIES_SAMPLES]
+            hit = _latest(charges, b["cadence"])
             if hits:
                 b["amount"] = round(statistics.mean(h[2] for h in hits), 2)
             b["samples"] = len(hits)
         else:
             # Same merchant and a similar amount, so one Amazon Prime bill does not match every Amazon order.
             # A close amount (or a charge assigned to this bill) wins over a merely similar one.
-            near = [c for c in charges if has_key(b, c[0])
-                    and abs(c[2] - b["amount"]) <= AMOUNT_TOLERANCE * max(b["amount"], c[2])]
+            near = [c for c in charges
+                    if abs(c[2] - b["amount"]) <= AMOUNT_TOLERANCE * max(b["amount"], c[2])]
             hit = next((c for c in near if amount_matches(b, c[2])), near[0] if near else None)
         # Every payment that counts for the bill (for a bill paid any time in a window).
-        paid_days = sorted({date.fromisoformat(c[1]) for c in charges if has_key(b, c[0]) and (
+        paid_days = sorted({date.fromisoformat(c[1]) for c in charges if (
             b.get("varies") or amount_matches(b, c[2]) or c[0] == (b["keys"][0] if b["keys"] else None))})
         row = {"date": hit[1], "amount": hit[2]} if hit else None
         b["last_date"] = row["date"] if row else None
@@ -299,6 +312,7 @@ def _bill_status(db: Database, today: date) -> list[dict]:
             b["monthly_equivalent"] = b["amount"] / step_months(cadence)
             continue
         b["window_opens"] = None
+        day_kept = None
         if b["next_due_override"]:
             due = date.fromisoformat(b["next_due_override"])
             while due < today:
@@ -313,16 +327,40 @@ def _bill_status(db: Database, today: date) -> list[dict]:
                 last = date(last.year, last.month, min(b["due_day"], calendar.monthrange(last.year, last.month)[1]))
             due = next_due(last, cadence, today)
         else:
-            day = b["due_day"] or 1
+            day = day_kept = b["due_day"] or 1
             due = date(today.year, today.month, min(day, calendar.monthrange(today.year, today.month)[1]))
             while due < today:
                 due = advance(due, cadence, day)
+        # Already charged (or paid) a few days ahead of this date, or today, pending included: that was
+        # this one, so the next is a cycle later. Otherwise it would count twice until the date passes:
+        # once as the charge and once as a bill still due.
+        near = timedelta(days=TAG_DATE_WINDOW.get(cadence, TAG_DATE_WINDOW_DEFAULT))
+        if any(due - near <= date.fromisoformat(c[1]) <= today for c in charges
+               if c[5] or (amount_matches(b, c[2]) and not (c[4] and b.get("varies")))):
+            due = advance(due, cadence, day_kept)
         b["next_due"] = due
         # A bill that skipped its last expected charge has probably ended (for example, an old lease).
         b["stale"] = bool(row) and not b["next_due_override"] and (
             advance(date.fromisoformat(row["date"]), cadence) + timedelta(days=STALE_GRACE_DAYS) < today)
         b["monthly_equivalent"] = b["amount"] * PER_MONTH.get(cadence, 1 / step_months(cadence))
     return bills
+
+
+def _latest(charges: list, cadence: str):
+    """A varying bill's newest charge (or deposit), which its next date follows. One left out of
+    averages only counts when it came about when the next was due: a one-time bonus from an employer
+    doesn't move the paydays, but a paycheck with extra in it is still that payday."""
+    usual = next((c for c in charges if not c[4]), None)
+    if not usual:
+        return charges[0] if charges else None
+    expected = advance(date.fromisoformat(usual[1]), cadence)
+    slack = TAG_DATE_WINDOW.get(cadence, TAG_DATE_WINDOW_DEFAULT)
+    for c in charges:
+        if c is usual:
+            break
+        if abs((date.fromisoformat(c[1]) - expected).days) <= slack:
+            return c
+    return usual
 
 
 PRICE_MIN_DIFF = 0.25    # a charge at least this far from a bill's amount is a new price
@@ -334,11 +372,11 @@ def _price_change(b: dict, charges: list, today: date) -> dict | None:
     """A fixed bill whose latest charge came at a different price: {"from", "to", "date"}. Only the
     bill's own charge counts: from its merchant, within 50% of the amount, and dated near when it
     was next due after the last charge at the old price (so an order from a bill's merchant, like a
-    store next to its membership, isn't taken for a new price). charges are newest first."""
+    store next to its membership, isn't taken for a new price). charges are the bill's own, newest first."""
     if b.get("varies") or b.get("kind") == "income" or b.get("archived_on") or b.get("cadence") == "biweekly":
         return None
     amount = b["amount"] or 0
-    own = [c for c in charges if has_key(b, c[0]) and abs(c[2] - amount) <= PRICE_SPREAD * max(amount, c[2])]
+    own = [c for c in charges if not c[4] and abs(c[2] - amount) <= PRICE_SPREAD * max(amount, c[2])]
     if not own:
         return None
     latest = own[0]
@@ -475,10 +513,12 @@ _series_cache: dict = {}
 def bill_series(db: Database, bills: list[dict]) -> dict[int, list[tuple[date, float]]]:
     """Posted charges (deposits for income) from each bill's merchant, for repeat checks."""
     key = (str(db.path), db.revision(), tuple((b["id"], b.get("keys") or b["match"], b.get("kind")) for b in bills))
-    if key not in _series_cache:
+    found = _series_cache.get(key)
+    if found is None:
+        found = {bid: Series(items) for bid, items in _bill_series(db, bills).items()}
         _series_cache.clear()
-        _series_cache[key] = {bid: Series(items) for bid, items in _bill_series(db, bills).items()}
-    return _series_cache[key]
+        _series_cache[key] = found
+    return found
 
 
 def _bill_series(db: Database, bills: list[dict]) -> dict[int, list[tuple[date, float]]]:
@@ -486,12 +526,15 @@ def _bill_series(db: Database, bills: list[dict]) -> dict[int, list[tuple[date, 
         rows = [dict(r) for r in conn.execute(
             "SELECT merchant, name, date, amount, bill_id FROM transactions "
             "WHERE source='plaid' AND pending=0 AND amount != 0 AND transfer_peer IS NULL")]
-    keyed = [(normalize(r["merchant"] or r["name"]), date.fromisoformat(r["date"]), r["amount"], r["bill_id"]) for r in rows]
+    by_key: dict[str, list[tuple]] = {}
+    for r in rows:
+        by_key.setdefault(normalize(r["merchant"] or r["name"]), []).append(
+            (date.fromisoformat(r["date"]), r["amount"], r["bill_id"]))
     out = {}
     for b in bills:
         income = b.get("kind") == "income"
-        out[b["id"]] = [(d, abs(a)) for k, d, a, bid in keyed
-                        if (a < 0) == income and bid in (None, b["id"]) and has_key(b, k)]
+        out[b["id"]] = [(d, abs(a)) for k, items in by_key.items() if has_key(b, k)
+                        for d, a, bid in items if (a < 0) == income and bid in (None, b["id"])]
     return out
 
 

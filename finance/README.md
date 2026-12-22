@@ -42,6 +42,15 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.67:
+
+- Faster: working out which bills transactions belong to is done once per merchant instead of once per transaction, finished answers for the app's screens are reused until something in the database changes, and they're prepared after each sync. Heavy requests run in their own thread, so one no longer holds up the next.
+- A sync asks every bank at the same time, and "Sync now" no longer waits for the notifications.
+- "Leave out of averages" on a transaction (`no_average`): a one-time bonus or an odd charge stays in the lists and the month's totals, but not in a bill's or paycheck's expected amount or in what's usual on Insights. Search can list them (`noavg=1`).
+- Fix: a bill with a set next date that had already been charged a few days early was counted twice until that date passed, once as the charge and once as a bill due.
+- Card credits can be marked as coming on their own (`auto`); those send no reminders, and the summary has what's left to use by hand (`to_use`).
+- A category far above its usual names the purchases behind it. Loans have the estimated forgiveness or payoff month (`ends`).
+
 Version 2.2.47:
 
 - Card credits whose amount or date varies (`amount_varies`, `date_varies` when adding one): nothing to use up, so they show what came in this period (this month when the date varies) and this year, never send reminders, are left out of the monthly total, and match money in with no amount limit when the amount varies. `/api/credits` items add `varies` and the two flags in `form`.

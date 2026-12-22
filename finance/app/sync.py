@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 import json
 import logging
@@ -63,7 +64,7 @@ ON CONFLICT(source, id) DO UPDATE SET
 
 
 RECHECK_CHANGE = 0.30   # a posted charge this much above its pending amount goes back to the inbox
-CARRIED = "reviewed, note, category_id, name_override, bill_id, tip, refund_due"
+CARRIED = "reviewed, note, category_id, name_override, bill_id, tip, refund_due, no_average"
 MATCH_DAYS_BEFORE = 3   # a posted charge can be dated this many days before its pending one
 MATCH_DAYS_AFTER = 14   # or this many after
 KEEP_GONE_DAYS = 14     # how long a removed pending charge waits to be matched
@@ -78,9 +79,11 @@ def _carry(conn, row, posted_id: str, posted_amount: float, pending_id: str) -> 
     conn.execute(
         "UPDATE transactions SET reviewed = MAX(reviewed, ?), note = COALESCE(note, ?), "
         "category_id = COALESCE(category_id, ?), name_override = COALESCE(name_override, ?), "
-        "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), refund_due = COALESCE(refund_due, ?), pending_amount = ?, "
+        "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), refund_due = COALESCE(refund_due, ?), "
+        "no_average = COALESCE(no_average, ?), pending_amount = ?, "
         "pending_id = COALESCE(pending_id, ?), posted_at = COALESCE(posted_at, ?) WHERE source='plaid' AND id=?",
         (reviewed, row["note"], row["category_id"], row["name_override"], row["bill_id"], row["tip"], row["refund_due"],
+         row["no_average"],
          row["amount"] if abs(row["amount"] - posted_amount) >= 0.005 else None, pending_id,
          datetime.now(timezone.utc).isoformat(timespec="seconds"), posted_id))
     _carry_rule(conn, row, posted_id)
@@ -338,39 +341,52 @@ async def sync_investments(db: Database, plaid: Plaid, item: dict) -> dict:
     return {"holdings": len(holdings.get("holdings") or []), "activity": len(activity["investment_transactions"])}
 
 
+async def _sync_one(db: Database, plaid: Plaid, item: dict) -> dict:
+    """One connection: balances, transactions, and investments. A failure stays with this connection."""
+    name = item["institution"] or item["item_id"]
+    result: dict = {}
+    try:
+        await refresh_accounts(db, plaid, item)  # first, so a new account appears even if transactions fail
+        if item.get("products") != "investments":
+            result = await sync_item(db, plaid, item)
+        else:
+            with db.connect() as conn:
+                conn.execute("UPDATE plaid_items SET status='ok', error_code=NULL, last_sync_at=? WHERE item_id=?",
+                             (datetime.now(timezone.utc).isoformat(), item["item_id"]))
+        if item.get("investments") == "on" or item.get("products") == "investments":
+            try:
+                result["investments"] = await sync_investments(db, plaid, item)
+            except PlaidError as e:
+                # A bank whose transactions synced stays connected; only its investments wait.
+                if e.error_code in LOGIN_ERRORS or item.get("products") == "investments":
+                    raise
+                log.warning("Plaid investments failed for %s: %s", name, e)
+                result["investments"] = {"error": e.error_code}
+    except PlaidError as e:
+        log.warning("Plaid sync failed for %s: %s", name, e)
+        status = "login_required" if e.error_code in LOGIN_ERRORS else "error"
+        with db.connect() as conn:
+            conn.execute("UPDATE plaid_items SET status=?, error_code=? WHERE item_id=?",
+                         (status, e.error_code, item["item_id"]))
+        return {"error": e.error_code}
+    return result
+
+
 async def sync_all(db: Database, plaid: Plaid) -> dict:
     with db.connect() as conn:
         items = [dict(r) for r in conn.execute("SELECT * FROM plaid_items")]
+    # Every bank at the same time: the wait is Plaid's answers, not the database.
+    done = await asyncio.gather(*(_sync_one(db, plaid, item) for item in items), return_exceptions=True)
+    failed = [r for r in done if isinstance(r, BaseException)]
+    if failed and len(failed) == len(done):
+        raise failed[0]  # nothing came in: Plaid can't be reached
     results = {}
-    for item in items:
+    for item, r in zip(items, done):
         name = item["institution"] or item["item_id"]
-        try:
-            await refresh_accounts(db, plaid, item)  # first, so a new account appears even if transactions fail
-            if item.get("products") != "investments":
-                results[name] = await sync_item(db, plaid, item)
-            else:
-                with db.connect() as conn:
-                    conn.execute("UPDATE plaid_items SET status='ok', error_code=NULL, last_sync_at=? WHERE item_id=?",
-                                 (datetime.now(timezone.utc).isoformat(), item["item_id"]))
-                results[name] = {}
-            if item.get("investments") == "on" or item.get("products") == "investments":
-                try:
-                    results[name]["investments"] = await sync_investments(db, plaid, item)
-                except PlaidError as e:
-                    # A bank whose transactions synced stays connected; only its investments wait.
-                    if e.error_code in LOGIN_ERRORS or item.get("products") == "investments":
-                        raise
-                    log.warning("Plaid investments failed for %s: %s", name, e)
-                    results[name]["investments"] = {"error": e.error_code}
-        except PlaidError as e:
-            log.warning("Plaid sync failed for %s: %s", name, e)
-            status = "login_required" if e.error_code in LOGIN_ERRORS else "error"
-            with db.connect() as conn:
-                conn.execute(
-                    "UPDATE plaid_items SET status=?, error_code=? WHERE item_id=?",
-                    (status, e.error_code, item["item_id"]),
-                )
-            results[name] = {"error": e.error_code}
+        if isinstance(r, BaseException):  # one bank's request failed; the rest still count
+            log.warning("Sync failed for %s: %r", name, r)
+            r = {"error": type(r).__name__}
+        results[name] = r
     with db.connect() as conn:
         pair_transfers(conn)
     db.set_kv("last_sync_at", datetime.now(timezone.utc).isoformat())

@@ -33,10 +33,11 @@ from .plaid import Plaid, PlaidError
 from .transit import transit_options
 from .investments import PLANS, limits, returns
 from .loans import loans
+from .answers import Answers
 from .apns import APNs
 from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
 from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
-from .insights import (KIND_LABELS, KIND_PILLS, KINDS, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
+from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
                        spending_rows)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
@@ -96,6 +97,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     cf_access = CloudflareAccess(settings)
     plaid = plaid or (Plaid(settings) if settings.plaid_configured else None)
     sync_lock = asyncio.Lock()
+    answers = Answers(lambda: (db.version(), today(), update_stamp()))
 
     seed_categories(db)
     with db.connect() as conn:
@@ -125,7 +127,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             with db.connect() as conn:
                 conn.execute("UPDATE plaid_items SET webhook=? WHERE item_id=?", (url, item["item_id"]))
 
-    async def run_sync() -> dict:
+    async def run_sync(then_notify: bool = True) -> dict:
+        """Pull from every bank, then send any notifications (then_notify=False: afterwards, so someone
+        waiting on the sync isn't also waiting on the pushes)."""
         results: dict = {}
         async with sync_lock:
             if plaid is not None:
@@ -135,13 +139,39 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     results["bills_added"] = save_detected(db, detect(db, datetime.now(PACIFIC).date()))
                     db.set_kv("bills_detected", "1")
         results["refunds"] = check_refunds(db, today())
+        if then_notify:
+            results |= await after_sync()
+        else:
+            keep_task(asyncio.create_task(after_sync()))
+        return results
+
+    async def after_sync() -> dict:
+        """The notifications a sync leads to, then the main screens' answers, ready before they're asked for."""
+        sent: dict = {}
         try:
-            results["push"] = await notify_after_sync()
-            results["price_push"] = await notify_price_changes()
-            results["credit_push"] = await notify_credits()
+            sent["push"] = await notify_after_sync()
+            sent["price_push"] = await notify_price_changes()
+            sent["credit_push"] = await notify_credits()
         except Exception:
             log.exception("Push notification failed")
-        return results
+        await warm()
+        return sent
+
+    running: set[asyncio.Task] = set()
+
+    def keep_task(task: asyncio.Task) -> None:
+        """Hold a background task until it's done (asyncio itself only keeps a weak reference)."""
+        running.add(task)
+        task.add_done_callback(running.discard)
+
+    async def warm() -> None:
+        """Work out the main screens' answers now, so the next open doesn't wait for them."""
+        for path, build in (("/api/inbox", inbox_data), ("/api/bills", bills_data), ("/api/credits", credits_data),
+                            ("/api/insights", insights_answer)):
+            try:
+                await run_in_threadpool(answers.get, path, build)
+            except Exception:
+                log.exception("Couldn't prepare %s", path)
 
     def credit_bill_tags() -> dict[str, int]:
         """Income bill tags of money in, needed only while a credit is tied to an income bill."""
@@ -162,10 +192,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     def credit_badges() -> tuple[dict[str, str], dict[int, str]]:
         """Which card credit each money in counts toward, reused until the data changes."""
         key = (db.revision(), today())
-        if key not in badge_cache:
+        found = badge_cache.get(key)
+        if found is None:
+            found = card_credits.badges(db, today(), credit_bill_tags())
             badge_cache.clear()
-            badge_cache[key] = card_credits.badges(db, today(), credit_bill_tags())
-        return badge_cache[key]
+            badge_cache[key] = found
+        return found
 
     def credit_badge(t: dict) -> str | None:
         if t.get("source", "plaid") != "plaid" or t["amount"] >= 0 or t.get("credit_id") == 0:
@@ -190,7 +222,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         if not 9 <= datetime.now(PACIFIC).hour < 21 or not push_kinds(db)["credits"]:
             return 0
         told = set(json.loads(db.get_kv("credit_told") or "[]"))
-        soon = card_credits.soon(credit_status())
+        soon = card_credits.soon(await run_in_threadpool(credit_status))
         fresh = [c for c in soon if f"{c['id']}:{c['start'].isoformat()}" not in told]
         if not fresh:
             return 0
@@ -207,7 +239,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         if not push_kinds(db)["prices"]:
             return 0
         told = set(json.loads(db.get_kv("price_told") or "[]"))
-        changes = [b for b in bill_status(db, today()) if b.get("price_change")]
+        changes = [b for b in await run_in_threadpool(bill_status, db, today()) if b.get("price_change")]
         fresh = [b for b in changes if f"{b['id']}:{b['price_change']['to']:.2f}" not in told]
         if not fresh:
             return 0
@@ -240,7 +272,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             if not (conn.execute("SELECT 1 FROM push_subs LIMIT 1").fetchone()
                     or conn.execute("SELECT 1 FROM apns_devices LIMIT 1").fetchone()):
                 return 0
-        rows = resolve(db, list_transactions(db, reviewed=False, limit=300))
+        rows = await run_in_threadpool(lambda: resolve(db, list_transactions(db, reviewed=False, limit=300)))
         message = after_sync_message(db, rows, broken_items(), inbox_count() + account_issues())
         if not message:
             return 0
@@ -264,6 +296,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 log.exception("Badge update failed")
 
     async def sync_loop():
+        await warm()  # after an update, before the first open
         await asyncio.sleep(60)
         while True:
             try:
@@ -613,6 +646,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     # ---------- JSON for the native app ----------
 
+    async def answer(request: Request, build) -> Response:
+        """A GET's JSON: the finished answer again when nothing has changed since, else worked out in
+        another thread, so a slow screen doesn't hold up the next request."""
+        key = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        body = await run_in_threadpool(answers.get, key, build)
+        return Response(body, media_type="application/json")
+
     HEX_COLORS = {"blue": "#0a84ff", "green": "#30d158", "orange": "#ff9f0a", "red": "#ff453a", "purple": "#bf5af2",
                   "pink": "#ff375f", "teal": "#40c8e0", "yellow": "#ffd60a", "indigo": "#5e5ce6", "gray": "#8e8e93"}
 
@@ -646,7 +686,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return [{"label": label, "items": [txn_json(t) for t in items]} for label, items in groups]
 
     @app.get("/api/inbox")
-    async def inbox_json(account: str = "", pending: int = 0, before: str = "", accounts: str = ""):
+    async def inbox_json(request: Request, account: str = "", pending: int = 0, before: str = "", accounts: str = ""):
+        return await answer(request, lambda: inbox_data(account, pending, before, accounts))
+
+    def inbox_data(account: str = "", pending: int = 0, before: str = "", accounts: str = "") -> dict:
         """The Inbox for the native app. With before (the next cursor from a previous answer), just the
         next page of All transactions; the app joins a day split across two pages. accounts narrows
         the list to several accounts (IDs separated by commas); account is the older, single form."""
@@ -705,7 +748,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"ok": True}
 
     @app.get("/api/sidebar")
-    async def sidebar():
+    async def sidebar(request: Request):
+        return await answer(request, sidebar_data)
+
+    def sidebar_data() -> dict:
         """What the Mac app's sidebar shows: the Inbox summary, the last sync, and the everyday
         accounts with their balances. Amounts come formatted, so the app shows them as they are."""
         cov = coverage(db, schedule(), today())
@@ -753,14 +799,17 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return Response(colors_css(db), media_type="text/css")
 
     def find_txn(source: str, tid: str) -> dict:
-        rows = list_transactions(db, where="t.source = ? AND t.id = ?", params=(source, tid), limit=1) \
+        rows = list_transactions(db, where="t.source = ? AND t.id = ?", params=(source, tid), limit=1, raw=True) \
             if source == "plaid" else []
         if not rows:
             raise HTTPException(404, "Transaction not found")
         return resolve(db, rows)[0]
 
     @app.get("/api/transactions/{source}/{tid}")
-    async def transaction_detail(source: str, tid: str):
+    async def transaction_detail(request: Request, source: str, tid: str):
+        return await answer(request, lambda: transaction_data(source, tid))
+
+    def transaction_data(source: str, tid: str) -> dict:
         t = find_txn(source, tid)
         keys = merchant_keys()
         return {
@@ -779,7 +828,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "bills": bill_choices(t["amount"] < 0),
             "merchant_count": len(keys.get(t["merchant_key"], [])),
             "similar": similar_merchants(t["merchant_key"], keys),
-            "merchant_rows": merchant_rows(t),
+            "merchant_rows": merchant_rows(t, keys),
+            "no_average": bool(t.get("no_average")),  # left out of averages
             "credit_choices": credit_choices() if t["amount"] < 0 else [],
             "credit_choice": t.get("credit_id"),
             "refund": {"due": t.get("refund_due"), "line": refund_line(t, money, shortdate),
@@ -794,17 +844,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     MERCHANT_ROWS_MAX = 300
 
-    def merchant_rows(t: dict) -> list[dict]:
+    def merchant_rows(t: dict, keys: dict[str, list[dict]]) -> list[dict]:
         """The other transactions "All from this merchant" would change (newest first, up to 300;
         older ones beyond that are always included), each with "likely": false when it probably
         isn't the same merchant. Plaid sometimes gives one merchant name to unrelated charges, so a
         row is doubted when its bank description starts differently from this one's and only one of
         the two descriptions mentions the merchant's name."""
-        key = t["merchant_key"]
-        with db.connect() as conn:
-            rows = [dict(r) for r in conn.execute(
-                "SELECT rowid, id, merchant, name FROM transactions WHERE source='plaid' AND id != ?", (t["id"],))]
-        ids = [r["id"] for r in rows if merchant_key(r) == key]
+        ids = [r["id"] for r in keys.get(t["merchant_key"], []) if r["id"] != t["id"]]
         if not ids:
             return []
         found = resolve(db, list_transactions(db, where=f"t.source = 'plaid' AND t.id IN ({','.join('?' * len(ids))})",
@@ -920,7 +966,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """Plaid transactions grouped by merchant key."""
         with db.connect() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT rowid, merchant, name FROM transactions WHERE source='plaid'")]
+                "SELECT rowid, id, merchant, name FROM transactions WHERE source='plaid'")]
         out: dict[str, list[dict]] = {}
         for r in rows:
             out.setdefault(merchant_key(r), []).append(r)
@@ -1021,6 +1067,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 if cid and not conn.execute("SELECT 1 FROM credits WHERE id=?", (cid,)).fetchone():
                     raise HTTPException(400, "Unknown credit")
                 conn.execute("UPDATE transactions SET credit_id=? WHERE source=? AND id=?", (cid, source, tid))
+        if "no_average" in body:  # leave this one out of averages (a one-time bonus, an odd charge)
+            with db.connect() as conn:
+                conn.execute("UPDATE transactions SET no_average=? WHERE source=? AND id=?",
+                             (1 if body["no_average"] else None, source, tid))
         if "refund_days" in body:  # a number of days from today, or null to stop expecting one
             days = body["refund_days"]
             due = None
@@ -1067,11 +1117,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"rows": {t["id"]: str(macro(t, review=wanted[t["id"]], dated=t["id"] in dated)) for t in rows}}
 
     @app.get("/api/merchant-names")
-    async def merchant_names():
+    async def merchant_names(request: Request):
+        return await answer(request, merchant_names_data)
+
+    def merchant_names_data() -> dict:
         """Names in use, most common first, for suggestions while typing a name."""
-        rows = resolve(db, list_transactions(db, limit=100000))
         counts: dict[str, int] = {}
-        for t in rows:
+        for t in history():
             counts[t["display_name"]] = counts.get(t["display_name"], 0) + 1
         return {"names": [n for n, _ in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))][:2000]}
 
@@ -1101,7 +1153,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return "Plaid tells the app when it has new transactions (none received yet), and it checks every hour too."
 
     @app.get("/api/accounts")
-    async def accounts_json():
+    async def accounts_json(request: Request):
+        return await answer(request, accounts_data)
+
+    def accounts_data() -> dict:
         """The Accounts page for the native app: accounts, bank connections, categories, renamed
         merchants, settings, and the server's version, with the lines the page shows."""
         with db.connect() as conn:
@@ -1186,6 +1241,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "total": f"{total} transactions stored", "version": version, "updating": bool(u and u["state"] == "updating"),
             "colors": [{"name": c, "hex": HEX_COLORS[c]} for c in COLORS],
         }
+
+    def update_stamp() -> int:
+        """Changes when the updater writes its file (the version line on Accounts)."""
+        try:
+            return (settings.data_dir / "update.json").stat().st_mtime_ns
+        except OSError:
+            return 0
 
     def server_update() -> dict | None:
         """On the standalone server: the running version and any update in progress, as the updater
@@ -1389,7 +1451,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         }
 
     @app.get("/api/bills")
-    async def bills_json():
+    async def bills_json(request: Request):
+        return await answer(request, bills_data)
+
+    def bills_data() -> dict:
         """The Bills page for the native app: coverage, payments in transit, what's due before payday,
         paydays, bills, income, and archived ones, with each one's editor values."""
         today_ = today()
@@ -1704,28 +1769,37 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             q["category"] = cats
         return q
 
+    history_cache: dict = {}
+
+    def history() -> list[dict]:
+        """Every transaction as the lists show it, newest first, kept until something changes: Insights
+        and each letter typed in Search start from it. A new list each time; the rows are shared."""
+        stamp = (db.version(), today())
+        found = history_cache.get(stamp)
+        if found is None:
+            found = resolve(db, list_transactions(db, limit=0))
+            history_cache.clear()
+            history_cache[stamp] = found
+        return list(found)
+
     def search(q: dict) -> list[dict]:
-        where, params = [], []
+        rows = history()
         accounts = q.get("account") or []
         if isinstance(accounts, str):
             accounts = [accounts]
         if accounts:
-            where.append(f"t.account_id IN ({','.join('?' * len(accounts))})")
-            params += accounts
+            rows = [t for t in rows if t["account_id"] in accounts]
         if q.get("start"):
-            where.append("t.date >= ?")
-            params.append(q["start"])
+            rows = [t for t in rows if t["date"] >= q["start"]]
         if q.get("end"):
-            where.append("t.date <= ?")
-            params.append(q["end"])
-        for key, op in (("min", ">="), ("max", "<=")):
+            rows = [t for t in rows if t["date"] <= q["end"]]
+        for key, sign in (("min", 1), ("max", -1)):
             if q.get(key):
                 try:
-                    params.append(abs(num(q[key])))
-                    where.append(f"ABS(t.amount) {op} ?")
+                    bound = abs(num(q[key]))
                 except ValueError:
-                    pass
-        rows = resolve(db, list_transactions(db, where=" AND ".join(where), params=tuple(params), limit=0))
+                    continue
+                rows = [t for t in rows if sign * (abs(t["amount"]) - bound) >= 0]
         if q.get("q"):
             needle = q["q"].lower()
             rows = [t for t in rows if needle in " ".join(
@@ -1744,6 +1818,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             rows = [t for t in rows if (t["note"] or "").strip()]
         if q.get("billed"):
             rows = [t for t in rows if t["bill"]]
+        if q.get("noavg"):  # left out of averages
+            rows = [t for t in rows if t.get("no_average")]
         if q.get("tipped"):
             rows = [t for t in rows if t["tip_info"]]
         if q.get("pending"):
@@ -1813,6 +1889,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.get("/api/search")
     async def search_json(request: Request):
+        return await answer(request, lambda: search_data(request))
+
+    def search_data(request: Request) -> dict:
         """Search for the native app: the same filters as the page (in the address), the results by
         day (or one dated list for other orders), the totals line, and the filter choices."""
         c = search_context(request)
@@ -1854,13 +1933,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     # ---------- insights ----------
 
-    async def insights_data(now: date) -> dict:
+    def insights_data(now: date) -> dict:
         """Everything Insights shows, for the page and the app."""
-        nw = await run_in_threadpool(net_worth, db, now)
-        rows = resolve(db, list_transactions(db, limit=0))
-        flow = monthly(db, rows, now)["months"]
+        nw = net_worth(db, now)
+        flow = monthly(db, history(), now)["months"]
         cats = {c["id"]: c for c in categories(db)}
-        inv = await run_in_threadpool(returns, db, now)
+        inv = returns(db, now)
         with db.connect() as conn:
             balances = {}
             for r in conn.execute("SELECT account_id, day, balance, flow FROM manual_balances ORDER BY day DESC"):
@@ -1872,7 +1950,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     @app.get("/insights", response_class=HTMLResponse)
     async def insights_page(request: Request):
         now = today()
-        d = await insights_data(now)
+        d = await run_in_threadpool(insights_data, now)
         nw, flow, cats, inv = d["nw"], d["flow"], d["cats"], d["inv"]
         data = {
             "networth": nw["points"],
@@ -2040,10 +2118,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             progress = None   # PSLF count, or how much is paid off
             stats, summary, note, hint = [], [], None, None
             if p:
-                progress = {"pslf": True, "left": f"{p['count']}", "right": "of 120", "pct": p["pct"]}
+                progress = {"pslf": True, "left": f"{p['count']}", "right": "of 120 qualifying payments", "pct": p["pct"]}
                 if p["left"] and p.get("last_month"):
                     stats = [{"label": "Payments left", "value": str(p["left"])},
-                             {"label": "Last payment", "value": month_label(p["last_month"])},
+                             {"label": "Est. forgiveness", "value": month_label(p["last_month"])},
                              {"label": "Forgiven", "value": f"≈ ${p['forgiven']:,.0f}", "up": True}]
                     summary = [{"label": "Payments left", "value": str(p["left"])},
                                {"label": "120th payment", "value": month_label(p["last_month"])},
@@ -2051,7 +2129,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                {"label": "Forgiven", "value": f"≈ {money(p['forgiven'])}", "up": True}]
                     hint = (f"{p['base']} as of {shortdate(p['as_of'])}" + (f", plus {p['added']} since" if p["added"] else "")
                             + f". Assumes {money(l['payment'] or 0)} every month at {l['rate']}%; the forgiven amount is the "
-                            "balance left after the 120th payment. Recalculate when your payment changes at recertification.")
+                            "balance left after the 120th payment. The date is the month of that payment; the "
+                            "discharge itself comes after you apply. Recalculate when your payment changes at recertification.")
                 elif not p["left"]:
                     note = {"text": "All 120 done: apply for forgiveness", "up": True}
             elif l.get("payoff") or "paid_pct" in l:
@@ -2071,6 +2150,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                         stats = [{"label": "Paid off", "value": "Never at this payment"}]
                 elif not l["has_details"]:
                     note = {"text": "Add the rate and payment for a payoff date", "up": False}
+            # When it's over, the one line to lead with: forgiven (PSLF) or paid off.
+            ends = None
+            if p and p["left"] and p.get("last_month"):
+                ends = {"label": "Estimated forgiveness", "value": month_label(p["last_month"])}
+            elif not p and l.get("payoff") and l["payoff"]["months"] is not None:
+                ends = {"label": "Estimated payoff", "value": month_label(l["payoff"]["month"])}
             recert = None
             if l.get("recert"):
                 days = l["recert_days"]
@@ -2078,7 +2163,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                           "soon": days < 60}
             out.append({
                 "id": l["id"], "name": l["name"], "balance": money(l["balance"]), "meta": meta,
-                "progress": progress, "stats": stats, "note": note, "recert": recert, "summary": summary, "hint": hint,
+                "progress": progress, "ends": ends, "stats": stats, "note": note, "recert": recert, "summary": summary, "hint": hint,
                 "form": {"plaid": l["source"] == "plaid", "balance": l["balance"], "rate": l["rate"],
                          "payment": l["payment"], "original": l["original"], "bill_id": l["bill_id"],
                          "pslf": l["pslf"], "pslf_count": p["base"] if p else None,
@@ -2123,13 +2208,18 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     PERIOD_LABELS = {"month": "Monthly", "quarter": "Quarterly", "half": "Every half year", "year": "Yearly"}
 
     @app.get("/api/credits")
-    async def credits_json():
+    async def credits_json(request: Request):
+        return await answer(request, credits_data)
+
+    def credits_data() -> dict:
         """Card credits grouped by card, for the Insights card. Ones ending soon with money left come
         first; used ones last; hidden ones separately."""
         items = credit_status()
         labels = {a["account_id"]: a["label"] for a in plaid_accounts()}
         def one(c):
             soon_ = c in card_credits.soon(items)
+            # auto: comes on its own (true), has to be used by hand (false), or not said yet (null).
+            when = {"auto": None if c.get("auto") is None else bool(c["auto"]), "days_left": c["days_left"]}
             form = {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"]),
                     "amount_varies": bool(c.get("amount_varies")), "date_varies": bool(c.get("date_varies"))}
             if c["varies"]:  # nothing to use up: what came in this period and this year
@@ -2137,13 +2227,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 line = f"{money(c['year_total'])} this year"
                 if per != "year":
                     line = f"{money(c['used'])} this {'half year' if per == 'half' else per} · " + line
-                return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["used"]),
+                return {**when, "id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["used"]),
                         "fraction": 0, "left": "", "done": False, "soon": False, "marked": False,
                         "manual": bool(c["manual"]), "hidden": bool(c["hidden"]), "varies": True, "line": line,
                         "period": "Date varies" if c.get("date_varies") else
                                   PERIOD_LABELS.get(c["period"], c["period"]) + " · amount varies",
                         "account": labels.get(c["account_id"] or "", "Any card"), "form": form}
-            return {"id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["this_amount"]),
+            return {**when, "id": c["id"], "name": c["name"], "used": money(c["used"]), "amount": money(c["this_amount"]),
                     "fraction": round(c["used"] / c["this_amount"], 3) if c["this_amount"] else 0,
                     "left": money(c["left"]), "done": c["left"] <= 0, "soon": soon_, "marked": c["marked"],
                     "ends": shortdate(c["end"].isoformat()),
@@ -2161,11 +2251,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 groups.setdefault(c["account_id"] or "", []).append(one(c))
         open_ = [c for c in items if not c["hidden"] and not c["varies"] and c["left"] > 0]
         countable = [c for c in items if not c["hidden"] and not c["varies"]]
+        by_hand = [c for c in open_ if not c.get("auto")]
         return {
             # The top card of the Bills tab's Credits section.
             "summary": {"left": money(sum(c["left"] for c in open_)),
                         "by": shortdate(min(c["end"] for c in open_).isoformat()) if open_ else None,
                         "open": len(open_), "count": len(countable),
+                        # The part that's lost unless it's used: without the ones that come on their own.
+                        "to_use": {"left": money(sum(c["left"] for c in by_hand)), "count": len(by_hand),
+                                   "by": shortdate(min(c["end"] for c in by_hand).isoformat()) if by_hand else None},
                         "monthly": money(sum(c["amount"] / card_credits.PERIOD_MONTHS.get(c["period"], 1) for c in countable))}
                        if countable else None,
             "imported": db.get_kv("credits_imported") == "1" or bool(items),
@@ -2204,9 +2298,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 raise HTTPException(400, "Pick a card")
             sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM credits").fetchone()[0]
             cur = conn.execute("INSERT INTO credits (name, account_id, amount, period, match, manual, sort, amount_varies, "
-                               "date_varies) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               "date_varies, auto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                (name, acct, amount, period, match, 1 if manual else 0, sort,
-                                1 if amount_varies else 0, 1 if date_varies else 0))
+                                1 if amount_varies else 0, 1 if date_varies else 0,
+                                None if body.get("auto") is None else 1 if body["auto"] else 0))
         db.set_kv("credits_imported", "1")  # so the app doesn't add its starting list on top
         return {"ok": True, "id": cur.lastrowid}
 
@@ -2251,6 +2346,17 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         db.set_kv("credits_imported", "1")
         return {"added": added}
 
+    @app.post("/api/credits/auto")
+    async def credits_auto(request: Request):
+        """Say which credits come on their own (the app's starting guess, by name). Only ones nobody
+        has said anything about yet are changed."""
+        body = await request.json()
+        with db.connect() as conn:
+            for value, key in ((1, "auto"), (0, "by_hand")):
+                conn.executemany("UPDATE credits SET auto=? WHERE id=? AND auto IS NULL",
+                                 [(value, int(i)) for i in body.get(key) or []])
+        return {"ok": True}
+
     @app.post("/api/credits/{credit_id}")
     async def credit_edit(credit_id: int, request: Request):
         """Rename, hide, or show a credit, change its amount or match words, mark this period used, or
@@ -2266,6 +2372,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 if not name:
                     raise HTTPException(400, "Enter a name")
                 conn.execute("UPDATE credits SET name=? WHERE id=?", (name, credit_id))
+            if "auto" in body:
+                conn.execute("UPDATE credits SET auto=? WHERE id=?", (1 if body["auto"] else 0, credit_id))
             if "hidden" in body:
                 conn.execute("UPDATE credits SET hidden=? WHERE id=?", (1 if body["hidden"] else 0, credit_id))
             if "amount" in body:
@@ -2304,16 +2412,23 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"ok": True}
 
     @app.get("/api/insights")
-    async def insights_json():
+    async def insights_json(request: Request):
+        return await answer(request, insights_answer)
+
+    def insights_answer() -> dict:
         """Insights for the native app. Chart series and form values are numbers; the lines the page
         shows come formatted."""
         now = today()
-        d = await insights_data(now)
+        d = insights_data(now)
         nw, flow, cats, inv = d["nw"], d["flow"], d["cats"], d["inv"]
         today_s = now.isoformat()
         tiles = [{"tone": n["tone"], "badge": n["badge"], "label": n["label"], "value": n["value"], "detail": n["detail"],
                   "text": bool(n.get("text")),
-                  "color": hex_color(cats[n["cat"]]["color"]) if n.get("cat") in cats else None, "search": n.get("href")}
+                  "color": hex_color(cats[n["cat"]]["color"]) if n.get("cat") in cats else None, "search": n.get("href"),
+                  # A category far from its usual: the amounts to compare, and what drove it.
+                  "category": cats[n["cat"]]["name"] if n.get("cat") in cats else None,
+                  "spent": n.get("spent"), "usual": n.get("usual"),
+                  "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why")}
                  for n in observations(flow, cats, now)]
         def cat_rows(m):
             rows = []
@@ -2808,7 +2923,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/sync")
     async def sync_now():
-        return {"results": await run_sync()}
+        return {"results": await run_sync(then_notify=False)}
 
     @app.post("/api/transactions/{source}/{tid}/review")
     async def review(source: str, tid: str, request: Request):

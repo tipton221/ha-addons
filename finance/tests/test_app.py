@@ -2234,8 +2234,9 @@ def test_insights_json_for_the_native_app(tmp_path, monkeypatch):
         assert car["meta"][0] == "Add the rate and payment" and car["progress"] is None and car["stats"] == []
         assert car["form"]["rate"] is None and car["form"]["pslf_as_of"] is None and car["id"] == bare
         study = loans_["Test Study Loan"]
-        assert study["progress"]["pslf"] and study["progress"]["right"] == "of 120" and study["form"]["pslf_count"] == 100
-        assert [s["label"] for s in study["stats"]] == ["Payments left", "Last payment", "Forgiven"]
+        assert study["progress"]["pslf"] and study["progress"]["right"] == "of 120 qualifying payments" and study["form"]["pslf_count"] == 100
+        assert [s["label"] for s in study["stats"]] == ["Payments left", "Est. forgiveness", "Forgiven"]
+        assert study["ends"]["label"] == "Estimated forgiveness" and study["ends"]["value"] == study["stats"][1]["value"]
         y = d["limits"]["years"][0]
         assert y["ira_line"].endswith("left") and y["plans"][0]["amount"] is None and y["plans"][0]["pct"] is None
         assert y["plans"][0]["line"].startswith("Not entered · limit ") and d["limits"]["footer"].startswith("IRS limits")
