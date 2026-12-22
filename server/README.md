@@ -26,7 +26,7 @@ A systemd timer (`finance-update.timer`) runs `update.sh` every minute (a quick 
 2. Stop the old copy (for the add-on: stop it and turn off "Start on boot"), so only one copy syncs and sends notifications.
 3. Copy the file to the server, for example `scp finance-backup-YYYY-MM-DD.db root@SERVER:/root/`.
 4. On the server: `/opt/finance-server/restore.sh /root/finance-backup-YYYY-MM-DD.db`. It checks the file, keeps the current database next to it (`finance.db.before-restore-<time>`), swaps the backup in, restarts, and prints the status.
-5. Run `bash setup.sh` again to set the web address and the Plaid and YNAB keys, keeping the rest.
+5. Run `bash setup.sh` again to set the web address and the Plaid keys, keeping the rest.
 6. Point the web address at this server's tunnel. Passkeys belong to the web address, so they keep working when the address stays the same.
 
 ## Push notifications for the native app

@@ -19,7 +19,6 @@ class Settings:
     plaid_env: str
     plaid_client_id: str
     plaid_secret: str
-    ynab_token: str
     sync_interval_hours: int
     session_hours: int
     apple_app_id: str = ""  # Team ID and bundle ID of the native app ("TEAMID.com.example.app"), for passkeys there
@@ -81,7 +80,6 @@ def load_settings() -> Settings:
         plaid_env=s("plaid_env", "production"),
         plaid_client_id=s("plaid_client_id"),
         plaid_secret=s("plaid_secret"),
-        ynab_token=s("ynab_token"),
         sync_interval_hours=int(opts.get("sync_interval_hours") or 4),
         # session_days replaced session_hours in 2.2.38; an old saved session_hours is ignored.
         session_hours=int(opts.get("session_days") or 30) * 24,

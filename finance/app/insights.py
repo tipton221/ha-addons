@@ -7,7 +7,7 @@ Net worth for each account on a given day comes from the best source available t
 - YNAB accounts with no Plaid account: YNAB's running balance, or a balance entered by hand
   if that is more recent.
 - Manual accounts (added in the app, for example a 403(b) Plaid can't reach): the most recent
-  balance entered on or before that day. One converted from YNAB (ynab_convert) is linked to its
+  balance entered on or before that day. One converted from YNAB (in 2.2.65) is linked to its
   imported account, whose balance counts until a newer one is entered.
 
 Spending and cash flow use Plaid transactions only. Each category counts as one kind:

@@ -519,11 +519,7 @@ details.add > summary { padding: 14px 0 6px; color: var(--blue); font-weight: 60
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 
-/* compare page */
-.link-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 0; }
-.link-row label { margin: 0; color: var(--text); font-size: 1rem; }
-.link-row label .small { display: block; }
-.selects { display: flex; flex-direction: column; gap: 6px; width: 55%; flex-shrink: 0; }
+/* folded lists */
 details:not(.add) > summary { padding: 6px 0; font-weight: 600; }
 .pill.tag { text-transform: none; letter-spacing: 0; font-size: 0.78rem; font-weight: 600; }
 

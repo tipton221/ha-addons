@@ -170,119 +170,7 @@ def test_sync_marks_login_required(tmp_path):
     assert result["Acme"] == {"error": "ITEM_LOGIN_REQUIRED"}
 
 
-# ---------------------------------------------------------------- YNAB and comparison
-
-from app.compare import compare_all, compare_lists, suggest_links  # noqa: E402
-from app.sync import sync_ynab  # noqa: E402
-
-
-class FakeYNAB:
-    configured = True
-
-    def __init__(self, accounts, batches):
-        self._accounts = accounts
-        self.batches = list(batches)
-        self.knowledge_seen = []
-
-    async def accounts(self):
-        return self._accounts
-
-    async def transactions(self, knowledge):
-        self.knowledge_seen.append(knowledge)
-        return self.batches.pop(0)
-
-
-def ytxn(tid, milli, d="2026-11-10", acct="y1", deleted=False, payee="Shop"):
-    return {"id": tid, "account_id": acct, "date": d, "amount": milli, "payee_name": payee,
-            "category_name": "Spending", "deleted": deleted}
-
-
-def test_ynab_import_signs_and_delta(tmp_path):
-    db = Database(tmp_path / "f.db")
-    ynab = FakeYNAB([{"id": "y1", "name": "ACME Gold Card", "type": "creditCard", "balance": -50000,
-                      "closed": False, "deleted": False}],
-                    [([ytxn("a", -12500), ytxn("b", 500000)], 10),
-                     ([ytxn("a", -12500, deleted=True)], 11)])
-    asyncio.run(sync_ynab(db, ynab))
-    with db.connect() as conn:
-        amounts = {r["id"]: r["amount"] for r in conn.execute("SELECT * FROM transactions WHERE source='ynab'")}
-    assert amounts == {"a": 12.5, "b": -500.0}  # outflow positive, like Plaid
-    asyncio.run(sync_ynab(db, ynab))
-    assert ynab.knowledge_seen == [None, 10]
-    with db.connect() as conn:
-        assert [r["id"] for r in conn.execute("SELECT id FROM transactions WHERE source='ynab'")] == ["b"]
-        acct = dict(conn.execute("SELECT * FROM accounts WHERE source='ynab'").fetchone())
-    assert acct["account_id"] == "ynab:y1" and acct["current_balance"] == -50.0
-
-
-def test_suggest_links():
-    plaid = [{"account_id": "p1", "name": "Acme Gold Card", "mask": "1111"},
-             {"account_id": "p2", "name": "Acme Business Cash(TM)", "mask": "2222"},
-             {"account_id": "p3", "name": "Acme Cash Preferred®", "mask": "3333"},
-             {"account_id": "p4", "name": "Acme Hotel Card", "mask": "4444"},
-             {"account_id": "p5", "name": "Acme Platinum Card®", "mask": "5555"},
-             {"account_id": "p6", "name": "Some Other Card", "mask": "9"}]
-    ynab = [{"account_id": "ynab:g", "name": "ACME Gold Card", "subtype": "open"},
-            {"account_id": "ynab:gold", "name": "Acme Gold Card old", "subtype": "closed"},
-            {"account_id": "ynab:bbc", "name": "ACME Business Cash", "subtype": "open"},
-            {"account_id": "ynab:bcp", "name": "ACME Cash Preferred", "subtype": "open"},
-            {"account_id": "ynab:h", "name": "ACME Hotel", "subtype": "open"},
-            {"account_id": "ynab:p", "name": "ACME Platinum Card", "subtype": "open"},
-            {"account_id": "ynab:wf", "name": "Savings Bank", "subtype": "open"}]
-    assert suggest_links(plaid, ynab) == {"p1": "ynab:g", "p2": "ynab:bbc", "p3": "ynab:bcp",
-                                          "p4": "ynab:h", "p5": "ynab:p"}
-
-
-def ct(src, tid, amount, d, pending=0):
-    return {"source": src, "id": tid, "date": d, "name": tid, "merchant": tid, "amount": amount,
-            "pending": pending, "category": None}
-
-
-def test_compare_lists():
-    plaid = [ct("plaid", "same", 10.0, "2026-11-01"),
-             ct("plaid", "shifted", 20.0, "2026-11-02"),
-             ct("plaid", "tip", 50.0, "2026-11-03"),
-             ct("plaid", "missing", 7.0, "2026-11-04"),
-             ct("plaid", "pend", 3.0, "2026-11-05", pending=1),
-             ct("plaid", "late", 9.0, "2026-11-20")]
-    ynab = [ct("ynab", "same", 10.0, "2026-11-01"),
-            ct("ynab", "shifted", 20.0, "2026-11-05"),
-            ct("ynab", "tip", 58.0, "2026-11-03"),
-            ct("ynab", "extra", 4.0, "2026-11-06"),
-            ct("ynab", "before", 1.0, "2026-10-01")]
-    r = compare_lists(plaid, ynab, "2026-11-01", "2026-11-10")
-    assert r.matched == 2
-    assert [t["id"] for t in r.only_plaid] == ["missing"]
-    assert [t["id"] for t in r.only_ynab] == ["extra"]
-    assert [(p["id"], y["id"]) for p, y in r.amount_differs] == [("tip", "tip")]
-
-
-def test_links_api_and_compare_page(tmp_path, monkeypatch):
-    settings = make_settings(tmp_path, monkeypatch)
-    app = create_app(settings, background_sync=False)
-    db = Database(tmp_path / "finance.db")
-    with db.connect() as conn:
-        conn.execute("INSERT INTO plaid_items (item_id, access_token, institution) VALUES ('i1','t','Acme')")
-        conn.execute("INSERT INTO accounts (account_id, source, item_id, name) VALUES ('p1','plaid','i1','Gold Card')")
-        conn.execute("INSERT INTO accounts (account_id, source, name, subtype) VALUES ('ynab:y1','ynab','ACME Gold Card','open')")
-        conn.execute("INSERT INTO sessions VALUES (?, '2099-01-01T00:00:00+00:00')",
-                     (__import__("hashlib").sha256(b"tok").hexdigest(),))
-        for i, (src, acct, d) in enumerate([("plaid", "p1", "2026-11-01"), ("ynab", "ynab:y1", "2026-11-02")]):
-            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount) VALUES (?,?,?,?,?,?)",
-                         (src, f"t{i}", acct, d, "Shop", 5.0))
-    with TestClient(app) as c:
-        c.cookies.set("finance_session", "tok")
-        page = c.get("/compare").text
-        assert "Gold Card" in page and "selected" in page  # suggestion preselected
-        assert c.post("/api/links", json={"links": {"p1": "ynab:y1", "bogus": "ynab:y1"}}, headers=H).json() == {"ok": True}
-        with db.connect() as conn:
-            assert [tuple(r) for r in conn.execute("SELECT * FROM account_links")] == [("p1", "ynab:y1")]
-        result = compare_all(db, today=__import__("datetime").date(2026, 11, 13))
-        assert result["pairs"][0].matched == 1
-        assert c.post("/api/links", json={"links": {"p1": ""}}, headers=H).status_code == 200
-        with db.connect() as conn:
-            assert conn.execute("SELECT COUNT(*) FROM account_links").fetchone()[0] == 0
-
+# ---------------------------------------------------------------- imported YNAB history
 
 def test_shortdate_shows_year_outside_current_year():
     from datetime import datetime as dt
@@ -293,87 +181,9 @@ def test_shortdate_shows_year_outside_current_year():
     assert shortdate(None, now) == ""
 
 
-def test_compare_flags_transactions_in_other_ynab_account(tmp_path):
-    from datetime import date as _date
-    db = Database(tmp_path / "f.db")
-    with db.connect() as conn:
-        conn.execute("INSERT INTO plaid_items (item_id, access_token, institution) VALUES ('i1','t','Acme')")
-        conn.execute("INSERT INTO accounts (account_id, source, item_id, name) VALUES ('p1','plaid','i1','Card Two')")
-        conn.execute("INSERT INTO accounts (account_id, source, name, subtype) VALUES "
-                     "('ynab:new','ynab','BCP','open'), ('ynab:old','ynab','BCP old','closed')")
-        conn.execute("INSERT INTO account_links VALUES ('p1', 'ynab:new')")
-        rows = [("plaid", "a", "p1", "2026-01-05", 10.0), ("plaid", "b", "p1", "2026-03-05", 20.0),
-                ("ynab", "y1", "ynab:old", "2026-01-06", 10.0), ("ynab", "y2", "ynab:new", "2026-03-05", 20.0)]
-        conn.executemany("INSERT INTO transactions (source, id, account_id, date, name, amount) "
-                         "VALUES (?, ?, ?, ?, 'Shop', ?)", rows)
-    r = compare_all(db, today=_date(2026, 11, 13))["pairs"][0]
-    assert r.matched == 1 and [t["id"] for t in r.only_plaid] == ["a"]
-    assert r.elsewhere == {"a": "BCP old"}
-    assert r.ynab_count == 1 and r.ynab_first == "2026-03-05"
-
-
-def test_ynab_full_history_reimport_once(tmp_path):
-    db = Database(tmp_path / "f.db")
-    db.set_kv("ynab_server_knowledge", "99")  # left over from an install that imported only a year
-    ynab = FakeYNAB([], [([], 100), ([], 101)])
-    asyncio.run(sync_ynab(db, ynab))
-    asyncio.run(sync_ynab(db, ynab))
-    assert ynab.knowledge_seen == [None, 100]
-
-
-def test_ynab_client_requests_full_history_first(tmp_path, monkeypatch):
-    import httpx
-    from app.ynab import YNAB
-    seen = []
-
-    def handler(request):
-        seen.append(dict(request.url.params))
-        return httpx.Response(200, json={"data": {"transactions": [], "server_knowledge": 5}})
-
-    settings = make_settings(tmp_path, monkeypatch, ynab_token="t")
-    client = httpx.AsyncClient(base_url="https://api.ynab.com/v1", transport=httpx.MockTransport(handler))
-    y = YNAB(settings, client)
-    asyncio.run(y.transactions(None))
-    asyncio.run(y.transactions(5))
-    assert seen == [{"since_date": "2000-01-01"}, {"last_knowledge_of_server": "5"}]
-
-
 def test_clean_account_names():
     from app.sync import _clean
     assert _clean("EXAMPLE BANK VISA�� CARD ...0000") == "EXAMPLE BANK VISA CARD ...0000"
-
-
-def test_compare_uses_purchase_date():
-    plaid = [dict(ct("plaid", "apple", 1694.94, "2026-09-19"), authorized_date="2026-09-14"),
-             dict(ct("plaid", "late", 50.0, "2026-09-19"), authorized_date=None)]
-    ynab = [ct("ynab", "apple", 1694.94, "2026-09-14"), ct("ynab", "late", 50.0, "2026-09-13")]
-    r = compare_lists(plaid, ynab, "2026-09-01", "2026-09-30")
-    assert r.matched == 1 and [t["id"] for t in r.only_plaid] == ["late"]
-
-
-def test_multiple_ynab_accounts_per_plaid_account(tmp_path, monkeypatch):
-    from datetime import date as _date
-    import hashlib
-    settings = make_settings(tmp_path, monkeypatch)
-    app = create_app(settings, background_sync=False)
-    db = Database(tmp_path / "finance.db")
-    with db.connect() as conn:
-        conn.execute("INSERT INTO plaid_items (item_id, access_token, institution) VALUES ('i1','t','Example Bank')")
-        conn.execute("INSERT INTO accounts (account_id, source, item_id, name) VALUES ('p1','plaid','i1','New Card')")
-        conn.execute("INSERT INTO accounts (account_id, source, name, subtype) VALUES "
-                     "('ynab:old','ynab','Old Card Rewards','open'), ('ynab:new','ynab','New Card Visa','open')")
-        conn.execute("INSERT INTO sessions VALUES (?, '2099-01-01T00:00:00+00:00')", (hashlib.sha256(b"tok").hexdigest(),))
-        rows = [("plaid", "a", "p1", "2025-01-05", 10.0), ("plaid", "b", "p1", "2026-10-26", 20.0),
-                ("ynab", "y1", "ynab:old", "2025-01-05", 10.0), ("ynab", "y2", "ynab:new", "2026-10-26", 20.0)]
-        conn.executemany("INSERT INTO transactions (source, id, account_id, date, name, amount) "
-                         "VALUES (?, ?, ?, ?, 'Shop', ?)", rows)
-    with TestClient(app) as c:
-        c.cookies.set("finance_session", "tok")
-        c.post("/api/links", json={"links": {"p1": ["ynab:new", "ynab:old", "ynab:new", "bogus"]}}, headers=H)
-        page = c.get("/compare").text
-    assert "New Card Visa + Old Card Rewards" in page
-    r = compare_all(db, today=_date(2026, 11, 13))["pairs"][0]
-    assert r.matched == 2 and not r.only_plaid and r.ynab_count == 2
 
 
 def test_links_table_migrates_from_single_link(tmp_path):
@@ -840,47 +650,6 @@ def test_card_payment_pairs_reviews_together_and_skips_search_totals(tmp_path, m
             assert conn.execute("SELECT reviewed FROM transactions WHERE id='rcv'").fetchone()[0] == 1
         s = c.get("/search?start=2026-11-01").text
         assert "out $40.00 · in $40.00 · not counting 2 transfers" in s
-
-
-# ---------------------------------------------------------------- 1.2.0: YNAB names
-
-def test_ynab_names_rename_merchants_one_offs_and_memos(tmp_path, monkeypatch):
-    import json as _json
-    rows = [("c1", "card", "2026-10-01", "SQ *BEAN CFE 0042", None, 4.5, 0, "FOOD_AND_DRINK", "X", 1),
-            ("c2", "card", "2026-10-08", "SQ *BEAN CFE 0042", None, 5.25, 0, "FOOD_AND_DRINK", "X", 1),
-            ("m1", "card", "2026-10-03", "MKTPLACE PMTS", None, 20.0, 0, "GENERAL_MERCHANDISE", "X", 1),
-            ("m2", "card", "2026-10-04", "MKTPLACE PMTS", None, 31.0, 0, "GENERAL_MERCHANDISE", "X", 1),
-            ("k1", "card", "2026-10-05", "KEPT NAME CO", None, 9.0, 0, "GENERAL_MERCHANDISE", "X", 1),
-            ("s1", "card", "2026-10-06", "PAYPAL *XYZ", None, 12.0, 0, "GENERAL_MERCHANDISE", "X", 1)]
-    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
-    ynab = [("y1", "2026-10-02", 4.5, "Bean Cafe", "oat latte"), ("y2", "2026-10-08", 5.25, "Bean Cafe", ""),
-            ("y3", "2026-10-03", 20.0, "Book Shop", ""), ("y4", "2026-10-05", 31.0, "Toy Store", "gift"),
-            ("y5", "2026-10-05", 9.0, "Other Name", ""), ("y6", "2026-10-07", 12.0, "Music App", "")]
-    with db.connect() as conn:
-        conn.execute("INSERT INTO accounts (account_id, source, name, type) VALUES ('ynab:a', 'ynab', 'Card A', 'creditCard')")
-        conn.execute("INSERT INTO account_links VALUES ('card', 'ynab:a')")
-        for i, d, amt, payee, memo in ynab:
-            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, merchant, amount, pending, raw, reviewed) "
-                         "VALUES ('ynab', ?, 'ynab:a', ?, ?, ?, ?, 0, ?, 1)", (i, d, payee, payee, amt, _json.dumps({"memo": memo})))
-        conn.execute("INSERT INTO merchant_rules (merchant_key, display_name) VALUES ('kept name co', 'My Name')")
-    with TestClient(app) as c:
-        c.cookies.set("finance_session", "tok")
-        r = c.post("/api/ynab-names", json={}, headers=H).json()
-        assert r == {"matched": 6, "merchants": 1, "one_off": 3, "notes": 2}
-        assert c.get("/api/transactions/plaid/s1").json()["name_is_override"]  # single match: one-off only
-        names = {i: c.get(f"/api/transactions/plaid/{i}").json() for i in ("c1", "c2", "m1", "m2", "k1")}
-        assert [names[i]["display_name"] for i in ("c1", "c2", "m1", "m2", "k1")] == \
-            ["Bean Cafe", "Bean Cafe", "Book Shop", "Toy Store", "My Name"]
-        assert names["c1"]["note"] == "oat latte" and names["m2"]["note"] == "gift"
-        assert names["m1"]["name_is_override"] and not names["c1"]["name_is_override"]
-        # "Just this one" renames only that transaction.
-        c.post("/api/transactions/plaid/m1", json={"display_name": "Used Books", "scope": "this"}, headers=H)
-        assert c.get("/api/transactions/plaid/m2").json()["display_name"] == "Toy Store"
-        assert "Used Books" in c.get("/search?q=used").text
-        # "All from this merchant" replaces the one-off names on every transaction from it.
-        c.post("/api/transactions/plaid/m1", json={"display_name": "Marketplace", "scope": "merchant"}, headers=H)
-        assert [c.get(f"/api/transactions/plaid/{i}").json()["display_name"] for i in ("m1", "m2")] == ["Marketplace"] * 2
-
 
 
 # ---------------------------------------------------------------- 1.3.0: editor, bills from transactions, income
@@ -3070,80 +2839,30 @@ def test_category_counts_match_search(tmp_path, monkeypatch):
             assert title == f"{x['count']} result{'' if x['count'] == 1 else 's'}"
 
 
-def ynab_plan(tmp_path, monkeypatch):
-    """A retirement plan imported from YNAB, with balances entered by hand since, and gains tracked."""
+def test_account_entered_by_hand_keeps_its_imported_history(tmp_path, monkeypatch):
+    """An account converted from YNAB: linked to the imported one, whose balances and transfers count
+    until a newer balance is entered. Nothing in the app or its pages needs YNAB for it."""
+    from app.insights import net_worth
+    from app.investments import flows
     settings = make_settings(tmp_path, monkeypatch)
     db = Database(tmp_path / "finance.db")
-    db.set_kv("inbox_initialized", "1")
-    seed(db, [], accounts=[("chk", "Checking", "depository", 1500.0, 1500.0)])
-    day = lambda n: (D.today() - timedelta(days=n)).isoformat()  # noqa: E731
+    seed(db, [], accounts=[])
     with db.connect() as conn:
-        for aid, name, t in (("ynab:plan", "Test Pension", "otherAsset"), ("ynab:chk", "Old Checking", "checking"),
-                             ("ynab:jar", "Coin Jar", "cash")):
-            conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype) VALUES (?, 'ynab', ?, ?, 'open')",
-                         (aid, name, t))
-        conn.execute("UPDATE accounts SET display_name='Pension Plan', track_returns=1 WHERE account_id='ynab:plan'")
-        conn.execute("INSERT INTO account_links VALUES ('chk', 'ynab:chk')")
-        for i, (aid, n, amt, raw) in enumerate((("ynab:plan", 300, -5000.0, "{}"), ("ynab:plan", 200, -400.0, "{}"),
-                                                ("ynab:plan", 120, -250.0, '{"transfer_account_id": "x"}'),
-                                                ("ynab:chk", 300, -900.0, "{}"), ("ynab:jar", 250, -40.0, "{}"))):
+        conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype) VALUES "
+                     "('ynab:plan', 'ynab', 'Test Pension', 'otherAsset', 'open')")
+        conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype, track_returns) VALUES "
+                     "('manual:plan', 'manual', 'Test Pension', 'asset', 'retirement', 1)")
+        conn.execute("INSERT INTO account_links VALUES ('manual:plan', 'ynab:plan')")
+        for tid, day, amt, raw in (("a", "2026-07-10", -5000, "{}"), ("b", "2026-08-10", -250, '{"transfer_account_id": "x"}')):
             conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, raw) "
-                         "VALUES ('ynab', ?, ?, ?, 'x', ?, ?)", (f"y{i}", aid, day(n), amt, raw))
-        for n, bal, flow in ((150, 5600, None), (100, 6000, None), (10, 6400, 100)):
-            conn.execute("INSERT INTO manual_balances (account_id, day, balance, flow) VALUES ('ynab:plan', ?, ?, ?)",
-                         (day(n), bal, flow))
-    return settings, db
-
-
-def test_ynab_account_entered_by_hand_is_converted(tmp_path, monkeypatch):
-    from app.ynab_convert import differences, figures
-    settings, db = ynab_plan(tmp_path, monkeypatch)
-    before = figures(db, D.today(), {})
-    with db.connect() as conn:
-        imported = [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY id")]
-    app = create_app(settings, background_sync=False)
-    with db.connect() as conn:
-        new = dict(conn.execute("SELECT * FROM accounts WHERE source='manual'").fetchone())
-        assert (new["name"], new["subtype"], new["track_returns"]) == ("Pension Plan", "retirement", 1)
-        assert conn.execute("SELECT COUNT(*) FROM manual_balances WHERE account_id=?", (new["account_id"],)).fetchone()[0] == 3
-        assert [tuple(r) for r in conn.execute("SELECT * FROM transactions ORDER BY id")] == imported
-        assert conn.execute("SELECT COUNT(*) FROM accounts WHERE source='ynab'").fetchone()[0] == 3
-    # Compared here under the old id. The YNAB transfer still counts as money put in.
-    after = figures(db, D.today(), {new["account_id"]: "ynab:plan"})
-    assert not differences(before, after) and any(k.startswith("ynab:plan") and k.endswith("put_in") for k in after)
-    assert after["ynab:plan 6m put_in"] == 350.0
-    kept = list(tmp_path.glob("finance.db.before-ynab-conversion-*"))
-    assert len(kept) == 1 and kept[0].stat().st_mode & 0o777 == 0o600 and not list(tmp_path.glob("*ynab-trial*"))
-    old = Database(kept[0])
-    assert not differences(before, figures(old, D.today(), {}))
-    create_app(settings, background_sync=False)   # a restart finds nothing left to convert
-    assert len(list(tmp_path.glob("finance.db.before-ynab-conversion-????????-??????"))) == 1
-    with TestClient(app) as c:   # now it can be renamed, and takes a new balance
+                         "VALUES ('ynab', ?, 'ynab:plan', ?, 'x', ?, ?)", (tid, day, amt, raw))
+        conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES ('manual:plan', '2026-10-05', 6000)")
+    nw = net_worth(db, D(2026, 11, 15))
+    assert {p["m"]: p["net"] for p in nw["points"]} == {
+        "2026-07": 5000.0, "2026-08": 5250.0, "2026-09": 5250.0, "2026-10": 6000.0, "2026-11": 6000.0}
+    assert [(a["id"], a["value"], a["manual"]) for a in nw["accounts"]] == [("manual:plan", 6000, True)]   # counted once
+    assert flows(db, ["manual:plan"]) == {"manual:plan": [("2026-08-10", 250.0)]}
+    with TestClient(create_app(settings, background_sync=False)) as c:
         c.cookies.set("finance_session", "tok")
-        aid = new["account_id"]
-        assert c.post("/api/manual-accounts", json={"id": aid, "name": "My Pension", "kind": "retirement"}, headers=H).status_code == 200
-        assert c.post("/api/balances", json={"account_id": aid, "balance": "6500"}, headers=H).status_code == 200
-        a = next(a for a in c.get("/api/insights").json()["networth"]["accounts"] if a["id"] == aid)
-        assert a["name"] == "My Pension" and a["value"] == "$6,500.00" and a["manual"] and "YNAB" not in a["subtitle"]
-        assert c.get("/insights").status_code == 200 and c.get("/compare").status_code == 200
-
-
-def test_ynab_conversion_that_would_change_a_figure_is_not_done(tmp_path, monkeypatch):
-    from app import ynab_convert
-    settings, db = ynab_plan(tmp_path, monkeypatch)
-    real = ynab_convert.convert
-
-    def loses_an_entry(conn, accounts, ids):
-        real(conn, accounts, ids)
-        conn.execute("DELETE FROM manual_balances WHERE balance=6400")
-
-    for broken in (loses_an_entry, lambda *a: 1 / 0):
-        monkeypatch.setattr(ynab_convert, "convert", broken)
-        app = create_app(settings, background_sync=False)
-        with db.connect() as conn:
-            assert conn.execute("SELECT COUNT(*) FROM manual_balances WHERE account_id='ynab:plan'").fetchone()[0] == 3
-            assert not conn.execute("SELECT 1 FROM accounts WHERE source='manual'").fetchone()
-        assert not list(tmp_path.glob("*ynab-trial*")) and not list(tmp_path.glob("*before-ynab*"))
-        with TestClient(app) as c:
-            c.cookies.set("finance_session", "tok")
-            assert any("left as it is" in b for b in c.get("/api/accounts").json()["banners"])
+        assert c.get("/insights").status_code == 200 and c.get("/accounts").status_code == 200
+        assert c.get("/compare").status_code == 404
