@@ -56,6 +56,19 @@ def money_moved(rows: list[dict]) -> list[dict]:
     return out
 
 
+def counted_moves(rows: list[dict], choices: dict[str, int]) -> list[dict]:
+    """The rows gains leave out as money put in or taken out. Not counted: a row set to "not a
+    contribution" by hand, and income nobody set to count (both are growth). `choices` is the year
+    chosen by hand, by row id."""
+    out = []
+    for r in money_moved(sorted(rows, key=lambda r: (r["date"], r["id"]))):
+        chosen = choices.get(r["id"], r["tax_year"])
+        if chosen == 0 or (r["income"] and chosen is None):
+            continue
+        out.append(r)
+    return out
+
+
 GAP_DAYS = 35   # a hand-entered balance further than this before a period's start can't anchor it
 IRA_SUBTYPES = {"ira", "roth"}          # Plaid subtypes under the personal IRA limit
 # Employee deferral limits (IRS). 403(b), 401(k), and 457(b) each have the plan limit; a 457(b)
@@ -116,11 +129,7 @@ def flows(db: Database, ids: list[str]) -> dict[str, list[tuple[str, float]]]:
         choices = {r["id"]: r["year"] for r in conn.execute("SELECT id, year FROM contribution_years")}
         for r in activity:
             plaid_from.setdefault(r["account_id"], r["date"])
-        for r in money_moved(activity):
-            chosen = choices.get(r["id"], r["tax_year"])
-            # Set to "not a contribution" by hand, or income nobody set to count: growth, not money put in.
-            if chosen == 0 or (r["income"] and chosen is None):
-                continue
+        for r in counted_moves(activity, choices):
             out[r["account_id"]].append((r["date"], -r["amount"]))
         # Money put in by hand is spread evenly, week by week, over the time since the previous
         # entry: payroll contributions arrive all through it, not on the day the balance was checked.
@@ -208,9 +217,12 @@ def returns(db: Database, today: date) -> dict:
         for r in conn.execute("SELECT * FROM holdings ORDER BY value DESC"):
             holdings[r["account_id"]].append(dict(r))
         activity = defaultdict(list)
-        for r in conn.execute("SELECT * FROM investment_txns ORDER BY date DESC"):
+        moves = [dict(r) for r in conn.execute("SELECT * FROM investment_txns ORDER BY date DESC")]
+        choices = {r["id"]: r["year"] for r in conn.execute("SELECT id, year FROM contribution_years")}
+        counted = {r["id"] for r in counted_moves(moves, choices)}
+        for r in moves:
             if len(activity[r["account_id"]]) < 25:
-                activity[r["account_id"]].append(dict(r))
+                activity[r["account_id"]].append({**r, "counted": r["id"] in counted})
     end_s = today.isoformat()
     rows = []
     totals = {}

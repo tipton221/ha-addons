@@ -1594,6 +1594,15 @@ def test_contributions_count_once_and_dividends_are_left_out(tmp_path, monkeypat
     with TestClient(app) as c:   # a deposit taken for a dividend can be set to count
         c.cookies.set("finance_session", "tok")
         assert c.post("/api/investments/tax-year", json={"id": "d", "year": 2026}, headers={"X-Finance": "1"}).status_code == 200
+        with db.connect() as conn:   # an account needs a balance to be listed
+            conn.execute("UPDATE accounts SET current_balance=1000 WHERE account_id IN ('roth', 'ira2')")
+        marks = {a["id"]: [(t["detail"].split(" · ")[0], t["amount"], t["counts"]) for t in a["activity"]]
+                 for a in c.get("/api/insights").json()["investments"]["accounts"]}
+        # The transfer sent twice is marked once; the deposit set to count is marked; a buy isn't.
+        assert sorted(m for _, amount, m in marks["roth"] if amount == "$250.00" and m) == ["Counts as put in"] * 2
+        assert [m for _, amount, m in marks["roth"] if amount == "$1.50"] == ["Counts as put in"]
+        assert [m for _, amount, m in marks["roth"] if amount == "-$251.50"] == [None]
+        assert [m for _, amount, m in marks["ira2"]] == [None, "Counts as put in"]   # dividend, then deposit
     assert limits(db, D(2026, 11, 20))["years"][0]["ira"] == 901.5
     assert ("2026-11-07", 1.5) in flows(db, ["roth"])["roth"]
 
@@ -3039,3 +3048,23 @@ def test_card_credit_badges_and_bill_takeover(tmp_path, monkeypatch):
         assert b["n1"][0] == "Coffee" and b["n2"][0] == "Lunch" and b["d2"][0] == "Lunch" and b["r1"][0] is None
         got = {x["name"]: x for g in c.get("/api/credits").json()["groups"] for x in g["items"]}
         assert got["Coffee"]["used"] == "$7.00" and got["Lunch"]["used"] == "$10.00"
+
+
+def test_category_counts_match_search(tmp_path, monkeypatch):
+    """A category's count covers its own, its merchant's and the bank's default, as Search does."""
+    rows = [("a", "card", "2026-09-03", "BOOK BARN", "Book Barn", 40.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("b", "card", "2026-09-04", "BOOK BARN", "Book Barn", 12.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("c", "card", "2026-10-04", "TOY TOWN", "Toy Town", 90.0, 0, "GENERAL_MERCHANDISE", "X", 0),
+            ("d", "card", "2026-10-05", "TEST DINER", "Test Diner", 20.0, 1, "FOOD_AND_DRINK", "X", 0)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        new = c.post("/api/categories", json={"name": "Hobbies", "color": "teal"}, headers=H).json()["id"]
+        with db.connect() as conn:
+            conn.execute("INSERT INTO merchant_rules (merchant_key, category_id) VALUES ('book barn', ?)", (new,))
+            conn.execute("UPDATE transactions SET category_id=? WHERE id='c'", (new,))
+        got = c.get("/api/accounts").json()["categories"]
+        assert next(x["count"] for x in got if x["id"] == new) == 3 and sum(x["count"] for x in got) == 4
+        for x in got:
+            title = c.get(f"/api/search?category={x['id']}").json()["title"]
+            assert title == f"{x['count']} result{'' if x['count'] == 1 else 's'}"
