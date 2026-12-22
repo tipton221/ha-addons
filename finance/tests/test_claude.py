@@ -58,7 +58,7 @@ def history(db):
 ANSWER = {"headline": "You moved, which brought movers and a new rent.",
           "reasons": [{"title": "The move.", "text": "Movers cost $1,500. That is about $1,234 more. It was 40% of the month.", "lines": [1, 2, 99, 2]},
                       {"title": "Old rent stopped", "text": "Your old flat is gone \u2014 nothing charged there.", "lines": [3, 1]}],
-          "summary": "A heavier month than usual.", "watch": ["Your new rent repeats every month.", "Expect $9,999 more."]}
+          "watch": ["Your new rent repeats every month.", "Expect $9,999 more."]}
 
 
 def review_of(db, m, today, out=ANSWER, noted=None):
@@ -89,7 +89,6 @@ def test_current_month_compares_the_same_days(tmp_path):
     history(db)
     c, text, r = review_of(db, "2026-10", date(2026, 10, 5))
     assert c["partial"] and round(c["usual"]) == 1000 and "days 1 to 5" in text  # groceries come on the 12th
-    assert r["summary"] == ""
 
 
 def test_no_review_without_enough_history(tmp_path):
@@ -222,6 +221,7 @@ def test_review_reaches_the_app(tmp_path, monkeypatch):
     v = [x for x in d["months"] if x["m"] == "2026-10"][0]["review"]
     assert v["compared"] == "$2,310 more than usual" and v["basis"] == "Usual is $1,200, a typical month out of the 3 before it"
     assert [x["change"] for x in v["reasons"]] == ["+$3,300", "-$1,000"] and v["other"] == "+$10"
+    assert v["total"] == "+$2,310" and v["watch"] == []                 # what was ahead of an older month has passed
     assert d["claude"] == {"on": False, "writing": []}
     c.post("/api/claude", json={"insights": False}, headers=H)
     assert all(x["review"] is None for x in c.get("/api/insights").json()["months"])
@@ -278,6 +278,7 @@ def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch)
                 break
             time.sleep(0.05)
         assert [m["title"] for m in sent] == ["Your October recap"]
+        assert [x for x in c.get("/api/insights").json()["months"] if x["m"] == "2026-10"][0]["review"]["watch"]
         n = len(fake.asked)
         c.post("/api/insights/note", json={"m": "2026-10", "text": "Moved"}, headers=H)
         settle(c, n + 1)
@@ -297,6 +298,8 @@ def test_a_large_one_time_purchase_does_not_raise_the_usual(tmp_path):
     names = {x["name"]: round(x["usual"], 2) for x in c["every"]}
     assert not names.get("Big Van Movers")                            # October's movers aren't usual
     assert names["Old Flat"] == 1000 and names["Corner Market"] == 200 and names["New Flat"] == 0
+    text = reviews.prompt(c, None, {}, [])
+    assert "nothing this month; last in September 2026" in text and "| New Flat | $1,800 | $0 | $1,800 | 1 on day 4; $1,800 in October 2026" in text
 
 
 def test_one_or_two_months_do_not_make_it_usual(tmp_path):
@@ -326,6 +329,6 @@ def test_one_or_two_months_do_not_make_it_usual(tmp_path):
     text = reviews.prompt(c, None, {}, [])
     assert "change from month to month, such as Diner" in text and "paid back more" in text
     # What no reason covers is named by category. The two dining lines cancel out, so nothing is left.
-    r = reviews.build({"headline": "An ordinary month.", "watch": [], "summary": "",
+    r = reviews.build({"headline": "An ordinary month.", "watch": [],
                        "reasons": [{"title": "Dining", "text": "", "lines": [1]}]}, c, text)
     assert abs(r["other"]) == 150 and r["other_why"].endswith("$150")
