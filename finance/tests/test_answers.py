@@ -291,13 +291,12 @@ def test_no_bank_answering_is_an_error(tmp_path):
 def test_outlier_lists_its_merchants(tmp_path):
     from app.insights import _breakdown
     m = {"shops": {"4": [("Sofa Store", 500.0, 1), ("Lamp Works", 90.0, 3), ("Book Barn", 20.0, 2), ("Pine Rugs", 10.0, 1),
-                         ("Returned Chair", -30.0, 1)]}}
-    b = _breakdown(m, "4", 590.0)
-    assert [(t["name"], t["count"]) for t in b["top"]] == [("Sofa Store", 1), ("Lamp Works", 3)]
-    assert b["others"] == {"count": 2, "amount": 0.0} or b["others"] is None
-    assert _breakdown(m, "4", 620.0)["others"] == {"count": 2, "amount": 30.0}
-    m["shops"]["4"] = m["shops"]["4"][:3]  # three or fewer are all named
-    assert len(_breakdown(m, "4", 610.0)["top"]) == 3 and _breakdown(m, "4", 610.0)["others"] is None
+                         ("Tin Cup", 9.0, 1), ("Paper Shop", 6.0, 1), ("Yarn Co", 4.0, 1), ("Returned Chair", -30.0, 1)]}}
+    b = _breakdown(m, "4", 639.0)
+    assert [(t["name"], t["count"]) for t in b["top"]] == [("Sofa Store", 1), ("Lamp Works", 3), ("Book Barn", 2), ("Pine Rugs", 1), ("Tin Cup", 1)]
+    assert b["others"] == {"count": 2, "amount": 10.0} and _breakdown(m, "4", 609.0)["others"] is None
+    m["shops"]["4"] = m["shops"]["4"][:5]  # five or fewer are all named
+    assert len(_breakdown(m, "4", 629.0)["top"]) == 5 and _breakdown(m, "4", 629.0)["others"] is None
     assert _breakdown(m, "9", 10.0) is None
 
 

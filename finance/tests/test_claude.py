@@ -332,3 +332,32 @@ def test_one_or_two_months_do_not_make_it_usual(tmp_path):
     r = reviews.build({"headline": "An ordinary month.", "watch": [],
                        "reasons": [{"title": "Dining", "text": "", "lines": [1]}]}, c, text)
     assert abs(r["other"]) == 150 and r["other_why"].endswith("$150")
+
+
+def test_unusual_categories_follow_the_month(tmp_path, monkeypatch):
+    """Each month has its own; the one still going is compared with the same days of the months before."""
+    c = TestClient(signed_in_client(tmp_path, monkeypatch))
+    c.cookies.set("finance_session", "tok")
+    import app.main as main
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 12, tzinfo=tz)
+    monkeypatch.setattr(main, "datetime", Clock)
+    rows, n = [], 0
+    def add(day, name, amount, cat):
+        nonlocal n
+        n += 1
+        rows.append((f"t{n}", "card", day, name.upper(), name, amount, 0, cat, "X", 1))
+    for m in ("2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11"):
+        add(f"{m}-05", "Corner Market", 100, "FOOD_AND_DRINK")
+        add(f"{m}-25", "Corner Market", 300, "FOOD_AND_DRINK")            # after the 10th
+        add(f"{m}-06", "Resale Site", -400, "GENERAL_MERCHANDISE")        # money back isn't a usual
+        add(f"{m}-07", "Book Barn", 60, "GENERAL_MERCHANDISE")
+    add("2026-10-08", "Sofa Store", 900, "GENERAL_MERCHANDISE")
+    add("2026-12-05", "Corner Market", 250, "FOOD_AND_DRINK")
+    seed(Database(tmp_path / "finance.db"), rows, accounts=CARD)
+    months = {m["m"]: m["unusual"] for m in c.get("/api/insights").json()["months"]}
+    assert [(t["spent"], t["usual"]) for t in months["2026-12"]] == [(250, 100)] and months["2026-12"][0]["breakdown"]["top"][0]["name"] == "Corner Market"
+    assert [(t["spent"], t["usual"], t["label"].split(" in ")[1]) for t in months["2026-10"]] == [(560, 60, "October")]
+    assert months["2026-11"] == []

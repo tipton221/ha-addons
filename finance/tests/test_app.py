@@ -1635,7 +1635,8 @@ def test_insight_tiles_pair_up(tmp_path):
     cats = {1: {"name": "Groceries"}, 2: {"name": "Shopping"}}
 
     def month(m, spend, income, saving=0.0, cats_=None):
-        return {"m": m, "spending": spend, "income": income, "saving": saving, "debt": 0.0, "cats": cats_ or {}}
+        return {"m": m, "spending": spend, "income": income, "saving": saving, "debt": 0.0, "cats": cats_ or {},
+                "shops": {c: [("A shop", v, 1)] for c, v in (cats_ or {}).items()}}
     base = [month(f"2026-{m:02d}", 1000, 3000, cats_={"1": 400, "2": 600}) for m in range(4, 10)]
     today = D(2026, 11, 3)                       # before the 5th: no "so far" tile
     # Income left over alone (1 tile) gets a partner: last month's top category.
