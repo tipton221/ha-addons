@@ -42,6 +42,11 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.68:
+
+- A card credit that comes on its own says when the charge it pays back is on the card (`charged`), pending or posted, while the credit itself hasn't posted.
+- A category far from its usual lists its top merchants and what the rest adds up to (`breakdown`).
+
 Version 2.2.67:
 
 - Faster: working out which bills transactions belong to is done once per merchant instead of once per transaction, finished answers for the app's screens are reused until something in the database changes, and they're prepared after each sync. Heavy requests run in their own thread, so one no longer holds up the next.

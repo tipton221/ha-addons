@@ -10,6 +10,9 @@ for the period before when that one still had room. A credit marked used by hand
 for that period; an amount used so far entered by hand (for a credit that never shows on the
 card) counts as that much, in place of what posted.
 
+One that comes on its own pays back a charge on the same card. Until the credit itself posts, a
+charge for about its amount with the credit's words (without "credit") says it's on the way.
+
 A credit whose amount or date varies (store offers that come back as statement credits) has
 nothing to use up: it shows what came in this period (this month when the date varies) and this
 year, never sends reminders, and matches money in without an amount limit when the amount varies.
@@ -81,6 +84,21 @@ def assign(credits: list[dict], money_in: list[dict]) -> dict[str, int]:
     return out
 
 
+def _charge(c: dict, charges: list[dict], start: date, end: date) -> dict | None:
+    """The latest charge this period that an automatic credit pays back: the credit's own words
+    without "credit", on its card, for its amount or a little more (tax)."""
+    words = set(normalize(c["match"] or "").split()) - {"credit", "credits"}
+    amount = amount_for(c, start)
+    if not c.get("auto") or not words or amount <= 0:
+        return None
+    for t in reversed(charges):
+        if (start.isoformat() <= t["date"] <= end.isoformat() and (not c["account_id"] or t["account_id"] == c["account_id"])
+                and amount * 0.98 <= t["amount"] <= max(amount + 1, amount * (1 + WORDS_SLACK))
+                and words <= set(normalize(f"{t['merchant'] or ''} {t['name'] or ''}").split())):
+            return t
+    return None
+
+
 def _load(db: Database, today: date, resolved_bills: dict[str, int] | None):
     with db.connect() as conn:
         credits = [dict(r) for r in conn.execute("SELECT * FROM credits ORDER BY sort, name COLLATE NOCASE")]
@@ -110,6 +128,9 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
     if not credits:
         return []
     with db.connect() as conn:
+        charges = [dict(r) for r in conn.execute(
+            "SELECT account_id, date, name, merchant, amount, pending FROM transactions "
+            "WHERE source='plaid' AND amount > 0 AND date >= ? ORDER BY date", (bounds("year", today)[0].isoformat(),))]
         marks = {(r["credit_id"], r["period_start"]): r["used"] for r in conn.execute("SELECT * FROM credit_marks")}
     owner = assign(credits, money_in)
     out = []
@@ -138,7 +159,8 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
         got = amount if marked else round(min(used[start] if entered is None else entered, amount), 2)
         out.append({**c, "varies": False, "start": start, "end": end, "this_amount": amount, "used": got,
                     "left": round(max(0.0, amount - got), 2), "marked": marked,
-                    "days_left": (end - today).days, "hits": hits})
+                    "days_left": (end - today).days, "hits": hits,
+                    "charge": _charge(c, charges, start, end) if got + 0.005 < amount else None})
     return out
 
 

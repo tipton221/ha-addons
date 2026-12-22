@@ -286,3 +286,41 @@ def test_no_bank_answering_is_an_error(tmp_path):
     except httpx.ConnectTimeout:
         pass
     assert db.get_kv("last_sync_at") is None  # nothing came in, so it doesn't say it synced
+
+
+def test_outlier_lists_its_merchants(tmp_path):
+    from app.insights import _breakdown
+    m = {"shops": {"4": [("Sofa Store", 500.0, 1), ("Lamp Works", 90.0, 3), ("Book Barn", 20.0, 2), ("Pine Rugs", 10.0, 1),
+                         ("Returned Chair", -30.0, 1)]}}
+    b = _breakdown(m, "4", 590.0)
+    assert [(t["name"], t["count"]) for t in b["top"]] == [("Sofa Store", 1), ("Lamp Works", 3)]
+    assert b["others"] == {"count": 2, "amount": 0.0} or b["others"] is None
+    assert _breakdown(m, "4", 620.0)["others"] == {"count": 2, "amount": 30.0}
+    m["shops"]["4"] = m["shops"]["4"][:3]  # three or fewer are all named
+    assert len(_breakdown(m, "4", 610.0)["top"]) == 3 and _breakdown(m, "4", 610.0)["others"] is None
+    assert _breakdown(m, "9", 10.0) is None
+
+
+def test_credit_on_its_way_once_its_charge_is_on_the_card(tmp_path, monkeypatch):
+    now = date.today().isoformat()
+    db, app = client_with(tmp_path, monkeypatch, [], CARD)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        c.post("/api/credits", json={"name": "Club", "amount": 12, "account_id": "card", "match": "club credit"}, headers=H)
+
+        def club():
+            return c.get("/api/credits").json()["groups"][0]["items"][0]
+
+        def add(tid, amount, pending, name="CLUB MEMBERSHIP"):
+            with db.connect() as conn:
+                conn.execute("INSERT INTO transactions (source, id, account_id, date, name, merchant, amount, pending) "
+                             "VALUES ('plaid', ?, 'card', ?, ?, 'Club', ?, ?)", (tid, now, name, amount, pending))
+        add("shop", 64.20, 0)                       # shopping there isn't the membership
+        add("fee", 13.24, 1)                        # with tax, still pending
+        assert "charged" not in club()              # only for one that comes on its own
+        c.post(f"/api/credits/{club()['id']}", json={"auto": True}, headers=H)
+        got = club()
+        assert got["charged"]["pending"] is True and got["charged"]["amount"] == "$13.24" and got["done"] is False
+        add("back", -13.24, 1, "CLUB CREDIT")       # the credit itself counts while still pending
+        got = club()
+        assert got["done"] is True and "charged" not in got
