@@ -108,6 +108,24 @@ def _default_category(t: dict, by_name: dict[str, int]) -> int | None:
     return by_name.get(name) or by_name.get("Other")
 
 
+def _category_id(t: dict, rule: dict, by_name: dict[str, int]) -> int | None:
+    """A transaction's own category, else its merchant's, else the default for the bank's category."""
+    return t.get("category_id") or rule.get("category_id") or _default_category(t, by_name)
+
+
+def category_counts(db: Database) -> dict[int, int]:
+    """How many transactions use each category, counted the way Search finds them."""
+    by_name = {c["name"]: c["id"] for c in categories(db)}
+    with db.connect() as conn:
+        rules = {r["merchant_key"]: dict(r) for r in conn.execute("SELECT * FROM merchant_rules")}
+    counts: dict[int, int] = {}
+    for t in list_transactions(db, limit=0):
+        cid = _category_id(t, rules.get(merchant_key(t)) or {}, by_name)
+        if cid is not None:
+            counts[cid] = counts.get(cid, 0) + 1
+    return counts
+
+
 def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[dict]:
     """Add display_name, category (dict), account_label, merchant_key, and bill (dict) to each row."""
     if not txns:
@@ -137,7 +155,7 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
         t["merchant_key"] = key
         t["display_name"] = (t.get("name_override") or rule.get("display_name") or t.get("merchant")
                              or t.get("name") or "(no name)")
-        cid = t.get("category_id") or rule.get("category_id") or _default_category(t, by_name)
+        cid = _category_id(t, rule, by_name)
         t["category_info"] = cats.get(cid)
         t["account_label"] = t.get("account_display_name") or t.get("account_name") or ""
         t["bill"] = None

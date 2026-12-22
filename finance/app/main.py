@@ -39,7 +39,7 @@ from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence,
 from .compare import compare_all
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
                        spending_rows)
-from .ledger import (COLORS, categories, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
+from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
 from . import credits as card_credits
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
@@ -1126,6 +1126,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
             ynab_total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='ynab'").fetchone()["n"]
         local = templates.env.filters["local"]
+        used = category_counts(db)
         accounts = []
         for a in plaid_accounts():
             parts = [a.get("institution") or "", (a.get("subtype") or a.get("type") or "").capitalize()]
@@ -1189,7 +1190,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "categories": [{"id": c["id"], "name": c["name"], "color": hex_color(c.get("color")),
                             "color_name": valid_color(c.get("color")),
                             "kind": c.get("kind") if c.get("kind") in KIND_PILLS else "spending",
-                            "kind_pill": KIND_PILLS.get(c.get("kind") or "spending", "Spending")} for c in categories(db)],
+                            "kind_pill": KIND_PILLS.get(c.get("kind") or "spending", "Spending"),
+                            "count": used.get(c["id"], 0)} for c in categories(db)],
             "kinds": [{"id": k, "label": v} for k, v in KIND_LABELS.items()],
             "rules": [{"key": r["merchant_key"], "name": r["display_name"] or r["bank"], "bank": r["bank"],
                        "count": r["count"],
@@ -1948,11 +1950,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 if p.get("since"):
                     note += f" · since {shortdate(p['since'])}"
                 lines.append({"period": k, "gain": None if new else gain, "up": (p["gain"] or 0) >= 0, "note": note})
-            hint = ("Gain is the change in balance minus money put in or taken out. Return weights each deposit by how "
-                    f"long it was invested. History starts {shortdate(a['first'])}.")
+            hint = f"History starts {shortdate(a['first'])}."
             if a["id"] in balances:
-                hint += (" Gains use the balances you entered (with the money put in), not other history. A period needs "
-                         "a balance within about a month before it starts; your record keeper can show the balance on a past date.")
+                hint += (" Gains use the balances you entered. A period needs one from within about a month "
+                         "before it starts.")
             holdings = []
             for h in a["holdings"]:
                 cash = h.get("kind") == "cash" or (h.get("ticker") or "").startswith("CUR:")
@@ -1973,7 +1974,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 # A plain name where the kind is known; the bank's own text then moves to the gray line.
                 activity.append({"name": plain or bank,
                                  "detail": f"{shortdate(t['date'])} · {bank if plain else kind}", "amount": money(0 - t["amount"]),
-                                 "inflow": t["amount"] < 0})
+                                 "inflow": t["amount"] < 0,
+                                 "counts": ("Counts as put in" if t["amount"] < 0 else "Counts as taken out")
+                                           if t.get("counted") else None})
             accounts.append({"id": a["id"], "name": a["name"], "value": money(a["value"]),
                              "note": "History starts today; gains show from tomorrow" if new else None,
                              "periods": lines, "table": table, "hint": hint, "holdings": holdings, "activity": activity})
@@ -2034,7 +2037,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         footer = "IRS limits for anyone under 50."
         if lim["ira_needs_investments"]:
             footer += (" IRA contributions are counted from Plaid Investments activity: add investments to that "
-                       "connection in Accounts › Connections.")
+                       "connection in Settings › Connections.")
         elif not lim["has_ira"]:
             footer += " No IRA is connected."
         return {"years": years, "footer": footer,
