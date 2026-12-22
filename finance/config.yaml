@@ -1,7 +1,7 @@
 name: Finance
-version: "2.2.65"
+version: "2.2.66"
 slug: finance
-description: Personal finance tracker (Plaid and YNAB), served at its own address through a Cloudflare Tunnel
+description: Personal finance tracker (Plaid), served at its own address through a Cloudflare Tunnel
 arch:
   - aarch64
   - amd64
@@ -18,7 +18,6 @@ options:
   plaid_env: production
   plaid_client_id: ""
   plaid_secret: ""
-  ynab_token: ""
   sync_interval_hours: 4
   session_days: 30
   apple_app_id: ""
@@ -32,7 +31,6 @@ schema:
   plaid_env: list(production|sandbox)
   plaid_client_id: str?
   plaid_secret: password?
-  ynab_token: password?
   sync_interval_hours: int(1,24)
   session_days: int(1,365)
   apple_app_id: str?

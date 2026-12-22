@@ -52,7 +52,7 @@
     </ul>
   </details>
   {% else %}
-  <p class="muted">No balances yet. Net worth appears after the first sync or YNAB import.</p>
+  <p class="muted">No balances yet. Net worth appears after the first sync.</p>
   {% endif %}
 </section>
 
@@ -460,8 +460,7 @@
   </details>
   {% endif %}
   <button class="add-btn" data-editor="manual-new">＋ Add an account by hand</button>
-  <p class="muted small">For accounts Plaid can't connect, like a 403(b), a car, or a loan. Plaid accounts update on their own.
-    {% if nw.accounts | selectattr("source", "equalto", "ynab") | list %}An account listed "From YNAB" that you also connected through Plaid counts twice: link the two on <a href="/compare">Compare with Plaid</a>, and its history comes from YNAB up to the Plaid connection.{% endif %}</p>
+  <p class="muted small">For accounts Plaid can't connect, like a 403(b), a car, or a loan. Plaid accounts update on their own.</p>
   <template id="manual-new">
     <h3 class="sheet-title">Add an account</h3>
     <form class="manual-form editor-form" autocomplete="off">

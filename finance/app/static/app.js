@@ -1282,29 +1282,6 @@ const pages = {
     });
   },
 
-  compare() {
-    const form = document.getElementById("links-form");
-    if (!form) return;
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const links = {};
-      form.querySelectorAll("select[data-plaid]").forEach((sel) => {
-        const list = (links[sel.dataset.plaid] ||= []);
-        if (sel.value) list.push(sel.value);
-      });
-      try { await api("/api/links", { links }); reloadHere(); } catch (e) { say(e.message, true); }
-    });
-    const names = document.getElementById("ynab-names");
-    if (names) names.addEventListener("click", async () => {
-      names.disabled = true;
-      try {
-        const r = await api("/api/ynab-names");
-        toast(`${r.merchants} merchants renamed, ${r.one_off} one-off names, ${r.notes} notes`);
-        setTimeout(() => reloadHere(), 1200);
-      } catch (e) { toast(e.message, true); names.disabled = false; }
-    });
-  },
-
   bills() {
     const detect = document.getElementById("detect");
     if (detect) detect.addEventListener("click", async () => {

@@ -36,7 +36,6 @@ from .loans import loans
 from .apns import APNs
 from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
 from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
-from .compare import compare_all
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations,
                        spending_rows)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
@@ -44,10 +43,7 @@ from .ledger import (COLORS, categories, category_counts, colors_css, group_by_d
 from . import credits as card_credits
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
-from .ynab_convert import ERROR_KEY as YNAB_CONVERT_ERROR, convert_entered_accounts
-from .ynab_names import apply_ynab_names
 from .webhooks import Verifier
-from .ynab import YNAB
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("finance")
@@ -90,7 +86,7 @@ def shortdate(d: str | None, today: datetime | None = None) -> str:
 
 
 def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
-               ynab: YNAB | None = None, background_sync: bool = True) -> FastAPI:
+               background_sync: bool = True) -> FastAPI:
     settings = settings or load_settings()
     db = Database(settings.data_dir / "finance.db")
     sessions = Sessions(db, settings)
@@ -99,7 +95,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     signin_codes = SignInCodes()
     cf_access = CloudflareAccess(settings)
     plaid = plaid or (Plaid(settings) if settings.plaid_configured else None)
-    ynab = ynab or YNAB(settings)
     sync_lock = asyncio.Lock()
 
     seed_categories(db)
@@ -111,8 +106,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         with db.connect() as conn:
             conn.execute("UPDATE transactions SET reviewed=1 WHERE date < date('now', '-7 day')")
         db.set_kv("inbox_initialized", "1")
-
-    convert_entered_accounts(db, datetime.now(PACIFIC).date())
 
     async def ensure_webhooks() -> None:
         """Give every connection the webhook address (new ones get it from Link). Failures only log:
@@ -141,9 +134,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 if db.get_kv("bills_detected") != "1":
                     results["bills_added"] = save_detected(db, detect(db, datetime.now(PACIFIC).date()))
                     db.set_kv("bills_detected", "1")
-            # YNAB is no longer synced (2.2.57). What was imported from it stays as stored history.
-            if db.get_kv("ynab_names_applied") != "1" and ynab_names_ready():
-                results["ynab_names"] = apply_ynab_names(db)  # once; the Compare page can run it again
         results["refunds"] = check_refunds(db, today())
         try:
             results["push"] = await notify_after_sync()
@@ -272,11 +262,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     await apns.refresh(db, {"badge": n, "clear": n == 0})
             except Exception:
                 log.exception("Badge update failed")
-
-    def ynab_names_ready() -> bool:
-        with db.connect() as conn:
-            return bool(conn.execute("SELECT 1 FROM account_links LIMIT 1").fetchone()
-                        and conn.execute("SELECT 1 FROM transactions WHERE source='ynab' LIMIT 1").fetchone())
 
     async def sync_loop():
         await asyncio.sleep(60)
@@ -1098,11 +1083,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "(SELECT COUNT(*) FROM accounts a WHERE a.item_id = plaid_items.item_id AND a.type='investment') AS invest_accounts "
                 "FROM plaid_items ORDER BY institution")]
             total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
-            ynab_total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='ynab'").fetchone()["n"]
-        ynab_status = {"count": ynab_total} if ynab_total else None
         return templates.TemplateResponse(request, "accounts.html", {
             "settings": settings, "plaid_ready": plaid is not None, "items": items,
-            "accounts": plaid_accounts(), "total": total, "ynab": ynab_status,
+            "accounts": plaid_accounts(), "total": total,
             "push_clear_others": db.get_kv("push_clear_others") == "1",
             "categories": categories(db), "colors": COLORS, "rules": merchant_rule_list(),
             "kind_labels": KIND_LABELS, "kind_pills": KIND_PILLS, "server_update": server_update(),
@@ -1127,7 +1110,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "(SELECT COUNT(*) FROM accounts a WHERE a.item_id = plaid_items.item_id AND a.type='investment') AS invest_accounts "
                 "FROM plaid_items ORDER BY institution")]
             total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
-            ynab_total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='ynab'").fetchone()["n"]
         local = templates.env.filters["local"]
         used = category_counts(db)
         accounts = []
@@ -1168,8 +1150,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "add_investments": ("Allow investments" if i["investments"] == "consent" else "Add investments")
                     if ok and i["invest_accounts"] and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
             })
-        ynab_line = (f"YNAB is no longer synced. The {ynab_total} transactions imported from it are kept."
-                     if ynab_total else "")
         u = server_update()
         version = None
         if u:
@@ -1186,11 +1166,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             banners.append("The Cloudflare Access check inside the app is off. Set cf_access_team_domain and cf_access_aud in the options.")
         if plaid is None:
             banners.append("Plaid is not set up. Add the client ID and secret in the options.")
-        if db.get_kv(YNAB_CONVERT_ERROR):
-            banners.append(db.get_kv(YNAB_CONVERT_ERROR))
         return {
             "banners": banners, "plaid_ready": plaid is not None,
-            "accounts": accounts, "connections": connections, "ynab": ynab_line,
+            "accounts": accounts, "connections": connections,
+            "ynab": "",  # always empty: app versions before December 22, 2026 need the field
             "plaid_updates": plaid_updates_line(),
             "categories": [{"id": c["id"], "name": c["name"], "color": hex_color(c.get("color")),
                             "color_name": valid_color(c.get("color")),
@@ -2354,7 +2333,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                              for p in nw["points"]],
                 "accounts": networth_accounts_json(nw, d["balances"], tracked),
                 "excluded": [{"id": a["id"], "name": a["name"]} for a in nw["excluded"]],
-                "has_ynab": any(a["source"] == "ynab" for a in nw["accounts"]),
+                "has_ynab": False,  # app versions before December 22, 2026 need the field
             },
             "investments": investments_json(inv, today_s, d["balances"]),
             "limits": limits_json(d["limits"], d["loan_bills"]),
@@ -2612,36 +2591,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         with db.connect() as conn:
             conn.execute("DELETE FROM manual_balances WHERE account_id=?", (aid,))
             conn.execute("DELETE FROM accounts WHERE account_id=? AND source='manual'", (aid,))
-        return {"ok": True}
-
-    @app.get("/compare", response_class=HTMLResponse)
-    async def compare_page(request: Request):
-        last = db.get_kv("ynab_names_result")
-        return templates.TemplateResponse(request, "compare.html", {
-            "c": compare_all(db), "names": json.loads(last) if last else None})
-
-    @app.post("/api/ynab-names")
-    async def run_ynab_names():
-        if not ynab_names_ready():
-            raise HTTPException(400, "Link accounts and sync YNAB first")
-        async with sync_lock:
-            return apply_ynab_names(db)
-
-    @app.post("/api/links")
-    async def save_links(request: Request):
-        body = await request.json()
-        links = body.get("links") or {}
-        with db.connect() as conn:
-            valid_p = {r["account_id"] for r in conn.execute("SELECT account_id FROM accounts WHERE source='plaid'")}
-            valid_y = {r["account_id"] for r in conn.execute("SELECT account_id FROM accounts WHERE source='ynab'")}
-            for pid, chosen in links.items():
-                if pid not in valid_p:
-                    continue
-                if isinstance(chosen, str):
-                    chosen = [chosen]
-                keep = [y for y in dict.fromkeys(chosen) if y in valid_y]
-                conn.execute("DELETE FROM account_links WHERE plaid_account_id=?", (pid,))
-                conn.executemany("INSERT INTO account_links VALUES (?, ?)", [(pid, y) for y in keep])
         return {"ok": True}
 
     @app.get("/link", response_class=HTMLResponse)
