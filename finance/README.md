@@ -42,6 +42,10 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.70:
+
+- Month reviews leave a large purchase made in only one earlier month out of what's usual, so one expensive month doesn't make the next six look low.
+
 Version 2.2.69:
 
 - Month reviews on Insights: Claude groups what changed in a month into a few reasons. The server compares the month with the average of up to six before it and does all the math; a reason's amount is the sum of its own lines, and a sentence with an amount Claude wasn't given is dropped. A note on a month ("Moved") is used as evidence. The current month is compared with the same days of earlier months, once a day. Last month's review sends one notification when it's ready.

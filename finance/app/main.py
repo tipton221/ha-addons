@@ -2581,7 +2581,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     + (f" by {calendar.month_name[int(m[5:])]} {int(r['day'][8:])}" if r["partial"] else ""))
         return {"headline": r["headline"], "compared": compared, "over": r["change"] >= 0,
                 "basis": f"Usual is {month_reviews.dollars(r['usual'])}, the average of the {r['months']} months before"
-                         + (" up to the same day" if r["partial"] else ""),
+                         + (" up to the same day" if r["partial"] else "")
+                         + (", without large one-time purchases" if r.get("one_off") else ""),
                 "reasons": [{"title": x["title"], "text": x["text"], "change": signed(x["change"]), "over": x["change"] >= 0}
                             for x in r["reasons"]],
                 "other": signed(r["other"]) if abs(r["other"]) >= 1 else None,

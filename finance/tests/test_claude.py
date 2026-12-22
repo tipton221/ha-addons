@@ -282,3 +282,19 @@ def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch)
         c.post("/api/insights/note", json={"m": "2026-10", "text": "Moved"}, headers=H)
         settle(c, n + 1)
         assert len(sent) == 1 and "October 2026: Moved" in fake.asked[-1]["messages"][0]["content"]
+
+
+def test_a_large_one_time_purchase_does_not_raise_the_usual(tmp_path):
+    db = Database(tmp_path / "f.db")
+    rows = history(db)
+    with db.connect() as conn:
+        conn.execute("DELETE FROM transactions")
+        conn.execute("DELETE FROM accounts")
+    seed(db, rows + [("n1", "card", "2026-11-04", "NEW FLAT", "New Flat", 1800, 0, "RENT_AND_UTILITIES", "X", 1),
+                     ("n2", "card", "2026-11-12", "CORNER MARKET", "Corner Market", 190, 0, "FOOD_AND_DRINK", "X", 1)], accounts=CARD)
+    got = resolve(db, list_transactions(db, limit=0))
+    c = reviews.compare(reviews.entries(db, got), "2026-11", date(2026, 12, 20))
+    names = {x["name"]: round(x["usual"], 2) for x in c["every"]}
+    assert c["one_off"] and "Big Van Movers" not in names            # October's movers aren't usual
+    assert names["Old Flat"] == 750 and names["Corner Market"] == 202.5  # three and four of the four months
+    assert "only one of those months" in reviews.prompt(c, None, {}, [])
