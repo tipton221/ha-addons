@@ -24,7 +24,7 @@ import calendar
 from collections import defaultdict
 from datetime import date, timedelta
 
-from .bills import amount_matches, has_key, normalize
+from .bills import add_months, amount_matches, has_key, normalize
 from .db import Database
 
 PERIODS = ("month", "quarter", "half", "year")
@@ -99,6 +99,34 @@ def _charge(c: dict, charges: list[dict], start: date, end: date) -> dict | None
     return None
 
 
+def next_time(c: dict, bills: list[dict], today: date) -> dict | None:
+    """When a credit that comes on its own runs next: {"date", "about"}. From the subscription it pays
+    back, when that is one of the recurring bills (the credit's words without "credit", on its card, for
+    at least its amount). Otherwise from the days the credit itself has posted, which is only about: a
+    date already past means this period's is late."""
+    if not c.get("auto") or c.get("varies"):
+        return None
+    words = set(normalize(c["match"] or c["name"] or "").split()) - {"credit", "credits"}
+    mine = [b for b in bills if words and b.get("kind") != "income" and b["active"] and not b["stale"] and not b.get("archived_on")
+            and (not c["account_id"] or b.get("account_id") in (None, c["account_id"]))
+            and (b["amount"] or 0) >= c["amount"] * 0.98
+            and any(words <= set(normalize(k).split()) for k in (b["name"], *(b.get("keys") or ())))]
+    if mine:
+        bill = min(mine, key=lambda b: (b["amount"], b["next_due"]))
+        return {"date": bill["next_due"], "about": False}
+    posted = c.get("posted") or []
+    if not posted:
+        return None
+    last = posted[-1]
+    days = [d.day for d in posted[-3:]]
+    day = sorted(days)[len(days) // 2] if max(days) - min(days) <= 5 else last.day
+    step = PERIOD_MONTHS.get(c["period"], 1)
+    due = add_months(last, step, day)
+    while due < c["start"]:
+        due = add_months(due, step, day)
+    return {"date": due, "about": True}
+
+
 def _load(db: Database, today: date, resolved_bills: dict[str, int] | None):
     with db.connect() as conn:
         credits = [dict(r) for r in conn.execute("SELECT * FROM credits ORDER BY sort, name COLLATE NOCASE")]
@@ -160,6 +188,7 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
         out.append({**c, "varies": False, "start": start, "end": end, "this_amount": amount, "used": got,
                     "left": round(max(0.0, amount - got), 2), "marked": marked,
                     "days_left": (end - today).days, "hits": hits,
+                    "posted": [date.fromisoformat(t["date"]) for t in money_in if owner.get(t["id"]) == c["id"]],
                     "charge": _charge(c, charges, start, end) if got + 0.005 < amount else None})
     return out
 

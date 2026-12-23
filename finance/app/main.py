@@ -629,6 +629,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         raw = db.get_kv("payday_schedule")
         return json.loads(raw) if raw else {"kind": "semimonthly", "days": [10, 25]}
 
+    def left_label(cov: dict) -> str:
+        return "Left until payday" if cov["waiting"] else f"Left through {shortdate(cov['payday'].isoformat())}"
+
+    def payday_note(cov: dict) -> str:
+        """Beside what's left: that the date is payday, or when the paycheck that hasn't come was expected."""
+        if not cov["waiting"]:
+            return "Payday"
+        return "Expected today" if cov["payday"] == cov["today"] else f"Expected {shortdate(cov['payday'].isoformat())}"
+
     def account_filter(value: str | None) -> str | None:
         """The one account the list is narrowed to (from the request), or None for all accounts.
         Filters live in the page, not the database, so a reload starts from All accounts."""
@@ -768,7 +777,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         synced = c["last_sync"]
         return {
             "summary": {
-                "label": f"Left through {shortdate(cov['payday'].isoformat())}", "amount": money(cov["left"]),
+                "label": left_label(cov), "note": payday_note(cov), "amount": money(cov["left"]),
                 "ok": bool(cov["ok"]), "cash": money(cov["cash"]), "cards": money(cov["cards"] + cov["pending"]),
                 "bills_due": money(cov["due_total"]),
                 "transit": (f"Counts {len(waiting)} payment{'' if len(waiting) == 1 else 's'} in transit as posted"
@@ -816,7 +825,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         cov = coverage(db, schedule(), today())
         synced = db.get_kv("last_sync_at")
         return {
-            "left": {"label": f"Left through {shortdate(cov['payday'].isoformat())}", "amount": money(cov["left"]),
+            "left": {"label": left_label(cov), "amount": money(cov["left"]),
                      "ok": bool(cov["ok"])},
             "synced_at": datetime.fromisoformat(synced).timestamp() if synced else None,
             "accounts": [{"id": a["account_id"], "name": a["pill"], "balance": money(a["current_balance"]),
@@ -1550,7 +1559,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         if cov["paycheck"]:
             p = cov["paycheck"]
             paydays = {"paycheck": {"id": p["id"], "name": p["name"], "color": hex_color(p.get("color"), "green"),
-                                    "text": f"{cadence_text(p['cadence'])} · next {shortdate(cov['payday'].isoformat())}"}}
+                                    "text": f"{cadence_text(p['cadence'])} · {'expected' if cov['waiting'] else 'next'} "
+                                            f"{shortdate(cov['payday'].isoformat())}"}}
         else:
             days = sched.get("days") or [10, 25]
             if sched.get("kind") == "biweekly":
@@ -1592,7 +1602,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                           "count": len(upcoming), "out": f"-{money(going_out)}",
                           "in": f"+{money(coming_in)}" if coming_in else None},
             "coverage": {
-                "title": f"Coverage through {shortdate(cov['payday'].isoformat())}",
+                "title": left_label(cov).replace("Left", "Coverage", 1), "note": payday_note(cov),
                 "rows": [
                     {"label": "Cash", "note": f"incl. {money(cov['transit_cash'])} in transit" if cov.get("transit_cash") else None,
                      "value": money(cov["cash"])},
@@ -2306,7 +2316,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                      "flow": f"{money(h['flow'])} in" if h["flow"] else None} for h in (hist or [])[:24]]})
         return out
 
-    PERIOD_LABELS = {"month": "Monthly", "quarter": "Quarterly", "half": "Every half year", "year": "Yearly"}
+    PERIOD_LABELS = {"month": "Monthly", "quarter": "Quarterly", "half": "Every 6 months", "year": "Yearly"}
 
     @app.get("/api/credits")
     async def credits_json(request: Request):
@@ -2317,6 +2327,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         first; used ones last; hidden ones separately."""
         items = credit_status()
         labels = {a["account_id"]: a["label"] for a in plaid_accounts()}
+        bills = bill_status(db, today()) if any(c.get("auto") for c in items) else []
         def one(c):
             soon_ = c in card_credits.soon(items)
             # auto: comes on its own (true), has to be used by hand (false), or not said yet (null).
@@ -2324,6 +2335,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             if charge := c.get("charge"):  # what the credit pays back is on the card, the credit isn't yet
                 when["charged"] = {"on": shortdate(charge["date"]), "amount": money(charge["amount"]),
                                    "pending": bool(charge["pending"])}
+            if runs := card_credits.next_time(c, bills, today()):  # the day its subscription charges
+                past = runs["date"] < today()
+                # The year only when the month alone could be read as this one.
+                day = (shortdate(runs["date"].isoformat()) if (runs["date"] - today()).days > 330
+                       else f"{runs['date']:%b} {runs['date'].day}")
+                when["next"] = {"text": f"{'Usually' if past else 'Next about' if runs['about'] else 'Next on'} {day}",
+                                # Still to come this period, so not late yet.
+                                "to_come": not past and runs["date"] <= c["end"]}
             form = {"name": c["name"], "amount": c["amount"], "match": c["match"], "manual": bool(c["manual"]),
                     "amount_varies": bool(c.get("amount_varies")), "date_varies": bool(c.get("date_varies"))}
             if c["varies"]:  # nothing to use up: what came in this period and this year

@@ -339,11 +339,39 @@ def _bill_status(db: Database, today: date) -> list[dict]:
                if c[5] or (amount_matches(b, c[2]) and not (c[4] and b.get("varies")))):
             due = advance(due, cadence, day_kept)
         b["next_due"] = due
+        b["waiting"] = False
+        if income and b.get("is_payday") and not b.get("archived_on"):
+            b["next_due"], b["waiting"] = _payday(b, charges, due, row, today)
         # A bill that skipped its last expected charge has probably ended (for example, an old lease).
         b["stale"] = bool(row) and not b["next_due_override"] and (
             advance(date.fromisoformat(row["date"]), cadence) + timedelta(days=STALE_GRACE_DAYS) < today)
         b["monthly_equivalent"] = b["amount"] * PER_MONTH.get(cadence, 1 / step_months(cadence))
     return bills
+
+
+PAYCHECK_PART = 0.5      # a deposit at least this much of the usual one is the paycheck, not a small refund
+
+
+def _payday(b: dict, charges: list, due: date, row: dict | None, today: date) -> tuple[date, bool]:
+    """A paycheck's next payday, and whether that day has come without the money. Paydays wait for the
+    deposit: the next one starts once it is on the account (pending counts, and so does one a few days
+    early), whatever its amount came to. One that never comes is given up after STALE_GRACE_DAYS."""
+    cadence = b["cadence"]
+    near = timedelta(days=TAG_DATE_WINDOW.get(cadence, TAG_DATE_WINDOW_DEFAULT))
+
+    def came(day: date) -> bool:
+        return any(day - near <= date.fromisoformat(c[1]) <= today
+                   and (c[5] or c[2] >= PAYCHECK_PART * (b["amount"] or 0)) for c in charges)
+    if came(due):
+        return advance(due, cadence, b["due_day"] or None), False
+    override = date.fromisoformat(b["next_due_override"]) if b["next_due_override"] else None
+    if not row and not override:
+        return due, False  # no paycheck seen yet, so nothing says when one was expected
+    expected = due if due <= today else (
+        due - timedelta(days=14) if cadence == "biweekly" else add_months(due, -step_months(cadence), b["due_day"] or None))
+    if (today - expected).days > STALE_GRACE_DAYS or (override and expected < override) or came(expected):
+        return due, False
+    return (expected, True) if expected <= today else (due, False)
 
 
 def _latest(charges: list, cadence: str):
@@ -576,9 +604,10 @@ def coverage(db: Database, schedule: dict, today: date | None = None) -> dict:
     # Paydays come from the recurring income marked as the paycheck, if there is one.
     all_bills = [b for b in all_bills if not b.get("archived_on")]  # archived bills are history only
     paycheck = next((b for b in all_bills if b.get("kind") == "income" and b.get("is_payday")), None)
+    waiting = bool(paycheck and paycheck.get("waiting"))  # payday came, the paycheck hasn't
     if paycheck:
         payday = paycheck["next_due"]
-        while payday <= today:
+        while payday <= today and not waiting:
             payday = advance(payday, paycheck["cadence"])
     else:
         payday = next_payday(schedule, today)
@@ -600,14 +629,15 @@ def coverage(db: Database, schedule: dict, today: date | None = None) -> dict:
     cash += transit["cash"]
     cards += transit["cards"]
     bills = [b for b in all_bills if b.get("kind") != "income"]  # coverage counts money going out
+    until = max(payday, today + timedelta(days=1))  # while waiting, today's bills still come out of this money
     due = [b for b in bills if b["active"] and not b["stale"] and (
-        b["window_opens"] < payday if b.get("window_opens") else today <= b["next_due"] < payday)]
+        b["window_opens"] < until if b.get("window_opens") else today <= b["next_due"] < until)]
     due_total = sum(b["amount"] for b in due)
     reserve = sum(b["monthly_equivalent"] for b in bills if b["active"] and not b["stale"]
                   and b["cadence"] not in ("monthly", "biweekly"))
     left = cash - cards - pending - due_total
     return {
-        "today": today, "payday": payday, "cash": cash, "cash_accounts": cash_accts,
+        "today": today, "payday": payday, "waiting": waiting, "cash": cash, "cash_accounts": cash_accts,
         "cards": cards, "pending": pending, "due": sorted(due, key=lambda b: b["next_due"]),
         "due_total": due_total, "left": left, "ok": left >= 0, "annual_reserve": reserve,
         "paycheck": paycheck, "transit": transit["items"],

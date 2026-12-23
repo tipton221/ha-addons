@@ -9,7 +9,7 @@
 <p id="msg" class="msg" role="status"></p>
 
 <section class="card">
-  <h2>Coverage through {{ cov.payday.isoformat() | shortdate }}</h2>
+  <h2>Coverage {% if cov.waiting %}until payday{% else %}through {{ cov.payday.isoformat() | shortdate }}{% endif %}</h2>
   <dl class="sums">
     <div><dt>Cash{% if cov.transit_cash %} <span class="muted small">incl. {{ cov.transit_cash | money }} in transit</span>{% endif %}</dt><dd>{{ cov.cash | money }}</dd></div>
     <div><dt>Card balances{% if cov.transit_cards %} <span class="muted small">incl. {{ cov.transit_cards | money }} in transit</span>{% endif %}</dt><dd>-{{ cov.cards | money }}</dd></div>
@@ -104,7 +104,7 @@
   <div class="edit-row" role="button" tabindex="0" data-editor="bill-{{ cov.paycheck.id }}">
     <div class="grow">
       <strong>From your paycheck</strong>
-      <span class="muted small"><span class="pill tag bill-{{ cov.paycheck.id }}">↻ {{ cov.paycheck.name }}</span> {{ cadence_label[cov.paycheck.cadence] }} · next {{ cov.payday.isoformat() | shortdate }}</span>
+      <span class="muted small"><span class="pill tag bill-{{ cov.paycheck.id }}">↻ {{ cov.paycheck.name }}</span> {{ cadence_label[cov.paycheck.cadence] }} · {{ "expected" if cov.waiting else "next" }} {{ cov.payday.isoformat() | shortdate }}</span>
     </div>
     <span class="chev" aria-hidden="true">›</span>
   </div>
