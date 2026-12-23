@@ -20,7 +20,7 @@
 {% endif %}
 
 <a id="coverage" class="card hero {{ 'ok' if cov.ok else 'short' }}" href="/bills">
-  <span class="eyebrow">Left through {{ cov.payday.isoformat() | shortdate }}</span>
+  <span class="eyebrow">Left {% if cov.waiting %}until payday{% else %}through {{ cov.payday.isoformat() | shortdate }}{% endif %}</span>
   <span class="big-number">{{ cov.left | money }}</span>
   <span class="parts">
     <span>Cash <b>{{ cov.cash | money }}</b></span>

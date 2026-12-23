@@ -323,3 +323,77 @@ def test_credit_on_its_way_once_its_charge_is_on_the_card(tmp_path, monkeypatch)
         add("back", -13.24, 1, "CLUB CREDIT")       # the credit itself counts while still pending
         got = club()
         assert got["done"] is True and "charged" not in got
+
+
+def test_payday_waits_for_the_paycheck(tmp_path):
+    """Midnight of payday isn't being paid: the next payday starts once the deposit is there."""
+    db = Database(tmp_path / "f.db")
+    seed(db, [pay("p1", "2026-11-27", 2000), pay("p2", "2026-12-11", 2000)], accounts=BANK)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence, kind, is_payday) "
+                     "VALUES ('Paycheck', 'acme payroll', 2000, 'biweekly', 'income', 1)")
+        for name, due in (("Today", "2026-12-25"), ("Later", "2026-12-30")):
+            conn.execute("INSERT INTO bills (name, match, amount, cadence, next_due_override) VALUES (?, ?, 10, 'monthly', ?)",
+                         (name, name.lower(), due))
+
+    def on(day):
+        c = coverage(db, SEMI, date(2026, 12, day))
+        return c["payday"], c["waiting"], [b["name"] for b in c["due"]]
+    payday, following = date(2026, 12, 25), date(2027, 1, 8)
+    assert on(24) == (payday, False, [])
+    assert on(25) == (payday, True, ["Today"])      # it's payday, but the money isn't there
+    assert on(28) == (payday, True, [])             # still late
+    assert on(30) == (payday, True, ["Later"])      # what's due that day still comes out of this money
+    assert coverage(db, SEMI, date(2027, 1, 5))["payday"] == following  # given up on after ten days
+    with db.connect() as conn:                      # a small refund from the employer isn't the paycheck
+        conn.execute("INSERT INTO transactions (source, id, account_id, date, name, merchant, amount, pending) "
+                     "SELECT source, 'small', account_id, '2026-12-25', name, merchant, -40, 0 FROM transactions WHERE id='p2'")
+    assert on(25)[:2] == (payday, True)
+    with db.connect() as conn:                      # pending counts, and so does one with a lot extra in it
+        conn.execute("UPDATE transactions SET amount=-5000, pending=1 WHERE id='small'")
+    assert on(25)[:2] == (following, False) and on(25)[2] == ["Today", "Later"]
+    with db.connect() as conn:                      # a day early too
+        conn.execute("UPDATE transactions SET date='2026-12-24' WHERE id='small'")
+    assert on(24)[:2] == (following, False) and on(25)[:2] == (following, False)
+
+
+def test_automatic_credits_say_when_they_run_next(tmp_path, monkeypatch):
+    rows = [("s1", "card", "2026-11-15", "STREAM CO", "Stream Co", 19.99, 0, "ENTERTAINMENT", "X", 1),
+            ("s0", "card", "2026-10-15", "STREAM CO", "Stream Co", 19.99, 0, "ENTERTAINMENT", "X", 1),
+            ("n1", "card", "2026-10-18", "NEWS CREDIT", "News Credit", -8, 0, "OTHER", "X", 1),
+            ("n2", "card", "2026-11-19", "NEWS CREDIT", "News Credit", -8, 0, "OTHER", "X", 1)]
+    db = Database(tmp_path / "f.db")
+    seed(db, rows, accounts=CARD)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence, due_day) VALUES ('Stream Co', 'stream co', 19.99, 'monthly', 15)")
+        for name, amount, auto in (("Stream", 10, 1), ("News", 8, 1), ("Never seen", 5, 1), ("By hand", 5, 0)):
+            conn.execute("INSERT INTO credits (name, account_id, amount, period, match, auto) VALUES (?, 'card', ?, 'month', ?, ?)",
+                         (name, amount, f"{name.lower()} credit", auto))
+
+    def on(day):
+        found = {c["name"]: cc.next_time(c, bill_status(db, day), day) for c in cc.status(db, day)}
+        return {n: (r["date"].isoformat(), r["about"]) if r else None for n, r in found.items()}
+    got = on(date(2026, 12, 10))
+    assert got == {"Stream": ("2026-12-15", False), "News": ("2026-12-19", True), "Never seen": None, "By hand": None}
+    assert on(date(2026, 12, 22))["News"] == ("2026-12-19", True)  # past, and it hasn't come
+    assert on(date(2026, 11, 20))["News"] == ("2026-12-19", True)  # came this month, so next month's
+
+
+def test_credits_answer_has_the_next_run(tmp_path, monkeypatch):
+    from datetime import timedelta
+    last = date.today() - timedelta(days=5)
+    db, app = client_with(tmp_path, monkeypatch, [("s1", "card", last.isoformat(), "STREAM CO", "Stream Co", 19.99, 0, "ENTERTAINMENT", "X", 1)], CARD)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence) VALUES ('Stream Co', 'stream co', 19.99, 'monthly')")
+        conn.execute("INSERT INTO credits (name, account_id, amount, period, match, auto) VALUES ('Stream', 'card', 10, 'month', 'stream credit', 1)")
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        got = c.get("/api/credits").json()["groups"][0]["items"][0]["next"]
+        due = bill_status(db, main_today())[0]["next_due"]
+        assert got == {"text": f"Next on {due:%b} {due.day}", "to_come": due <= cc.bounds("month", main_today())[1]}
+
+
+def main_today():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
