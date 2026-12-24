@@ -26,6 +26,7 @@ TAG_DATE_WINDOW = {"biweekly": 3}  # days either side of a scheduled date
 TAG_DATE_WINDOW_DEFAULT = 6
 MIN_BILL = 5.00         # ignore tiny recurring charges
 STALE_GRACE_DAYS = 10  # a bill this late with no charge has probably ended
+LATE_DAYS = 7          # until then, one that hasn't been charged is still expected this long after its date
 
 CADENCE_MONTHS = {"monthly": 1, "quarterly": 3, "semiannual": 6, "yearly": 12}
 CADENCES = ("monthly", "biweekly", "quarterly", "semiannual", "yearly")  # biweekly is for paychecks
@@ -106,14 +107,6 @@ def add_months(d: date, months: int, day: int | None = None) -> date:
     y, m = d.year + m // 12, m % 12 + 1
     last = calendar.monthrange(y, m)[1]
     return date(y, m, min(day or d.day, last))
-
-
-def next_due(last_seen: date, cadence: str, today: date) -> date:
-    step = step_months(cadence)
-    due = add_months(last_seen, step)
-    while due < today:
-        due = add_months(due, step, last_seen.day)
-    return due
 
 
 @dataclass
@@ -283,6 +276,9 @@ def _bill_status(db: Database, today: date) -> list[dict]:
         b["account_id"] = b["account_choice"] or b["auto_account_id"]
         cadence = b["cadence"]
         window = b.get("window_months") or 0
+        # Late: its date went by without the charge, and it's still expected and counted.
+        b["late"] = False
+        counted = not income and b["active"] and not b.get("archived_on")
         if window and cadence != "biweekly":
             # Paid any time in a window before its due date: the due dates follow the schedule (paying
             # early doesn't move next year's), and a cycle is done once a payment lands in its window.
@@ -309,47 +305,68 @@ def _bill_status(db: Database, today: date) -> list[dict]:
             b["stale"] = bool(row) and not b["next_due_override"] and (
                 add_months(date.fromisoformat(row["date"]), step_months(cadence) + window)
                 + timedelta(days=WINDOW_GRACE_DAYS) < today)
+            b["late"] = bool(counted and due < today and not b["stale"] and (row or b["next_due_override"]))
             b["monthly_equivalent"] = b["amount"] / step_months(cadence)
             continue
         b["window_opens"] = None
-        day_kept = None
+        day_kept = missed = None  # missed: the last date that went by
         if b["next_due_override"]:
             due = date.fromisoformat(b["next_due_override"])
-            while due < today:
-                due = advance(due, cadence)
         elif row and cadence == "biweekly":
             due = advance(date.fromisoformat(row["date"]), cadence)
-            while due < today:
-                due = advance(due, cadence)
         elif row:
             last = date.fromisoformat(row["date"])
             if b["due_day"]:
                 last = date(last.year, last.month, min(b["due_day"], calendar.monthrange(last.year, last.month)[1]))
-            due = next_due(last, cadence, today)
+            due, day_kept = advance(last, cadence), last.day
         else:
-            day = day_kept = b["due_day"] or 1
-            due = date(today.year, today.month, min(day, calendar.monthrange(today.year, today.month)[1]))
-            while due < today:
-                due = advance(due, cadence, day)
+            day_kept = b["due_day"] or 1
+            due = date(today.year, today.month, min(day_kept, calendar.monthrange(today.year, today.month)[1]))
+        while due < today:
+            missed, due = due, advance(due, cadence, day_kept)
         # Already charged (or paid) a few days ahead of this date, or today, pending included: that was
         # this one, so the next is a cycle later. Otherwise it would count twice until the date passes:
         # once as the charge and once as a bill still due.
         near = timedelta(days=TAG_DATE_WINDOW.get(cadence, TAG_DATE_WINDOW_DEFAULT))
-        if any(due - near <= date.fromisoformat(c[1]) <= today for c in charges
-               if c[5] or (amount_matches(b, c[2]) and not (c[4] and b.get("varies")))):
+        if any(due - near <= date.fromisoformat(c[1]) <= today and _pays(b, c) for c in charges):
             due = advance(due, cadence, day_kept)
+        elif counted and missed and _still_expected(b, charges, missed, row, today):
+            due, b["late"] = missed, True
         b["next_due"] = due
         b["waiting"] = False
         if income and b.get("is_payday") and not b.get("archived_on"):
             b["next_due"], b["waiting"] = _payday(b, charges, due, row, today)
         # A bill that skipped its last expected charge has probably ended (for example, an old lease).
-        b["stale"] = bool(row) and not b["next_due_override"] and (
+        b["stale"] = bool(row) and not b["late"] and not b["next_due_override"] and (
             advance(date.fromisoformat(row["date"]), cadence) + timedelta(days=STALE_GRACE_DAYS) < today)
         b["monthly_equivalent"] = b["amount"] * PER_MONTH.get(cadence, 1 / step_months(cadence))
     return bills
 
 
 PAYCHECK_PART = 0.5      # a deposit at least this much of the usual one is the paycheck, not a small refund
+
+
+def _pays(b: dict, c: tuple) -> bool:
+    """Whether one of a bill's charges pays it: set to it by hand, or for about its amount (any amount
+    when it varies, except a one-time charge left out of averages)."""
+    return c[5] or (amount_matches(b, c[2]) and not (c[4] and b.get("varies")))
+
+
+def _still_expected(b: dict, charges: list, missed: date, row: dict | None, today: date) -> bool:
+    """Whether a bill due on missed just hasn't been charged yet (a weekend, a bank holiday, a slow bank).
+    For LATE_DAYS it stays that payment, as a payday waits for its paycheck. It came if there is a charge
+    from a few days ahead of the date on, at a new price too. A bill that had stopped before then isn't
+    expected, and neither is one never charged, unless you set that date yourself."""
+    if (today - missed).days > LATE_DAYS:
+        return False
+    near = timedelta(days=TAG_DATE_WINDOW.get(b["cadence"], TAG_DATE_WINDOW_DEFAULT))
+    if any(missed - near <= date.fromisoformat(c[1]) <= today
+           and (_pays(b, c) or (not c[4] and c[2] >= PAYCHECK_PART * (b["amount"] or 0))) for c in charges):
+        return False
+    if b["next_due_override"] == missed.isoformat():
+        return True
+    return bool(row) and (
+        advance(date.fromisoformat(row["date"]), b["cadence"]) + timedelta(days=STALE_GRACE_DAYS) >= missed)
 
 
 def _payday(b: dict, charges: list, due: date, row: dict | None, today: date) -> tuple[date, bool]:
@@ -630,8 +647,8 @@ def coverage(db: Database, schedule: dict, today: date | None = None) -> dict:
     cards += transit["cards"]
     bills = [b for b in all_bills if b.get("kind") != "income"]  # coverage counts money going out
     until = max(payday, today + timedelta(days=1))  # while waiting, today's bills still come out of this money
-    due = [b for b in bills if b["active"] and not b["stale"] and (
-        b["window_opens"] < until if b.get("window_opens") else today <= b["next_due"] < until)]
+    # One that is late has a date before today, and still has to come out of it too.
+    due = [b for b in bills if b["active"] and not b["stale"] and (b.get("window_opens") or b["next_due"]) < until]
     due_total = sum(b["amount"] for b in due)
     reserve = sum(b["monthly_equivalent"] for b in bills if b["active"] and not b["stale"]
                   and b["cadence"] not in ("monthly", "biweekly"))
