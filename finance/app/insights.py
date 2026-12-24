@@ -41,6 +41,10 @@ MANUAL_KINDS = {"retirement": "Retirement", "investment": "Investment", "cash": 
                 "property": "Property", "other_asset": "Other asset", "loan": "Loan",
                 "other_debt": "Other debt"}
 MANUAL_DEBTS = {"loan", "other_debt"}
+# A bank account whose connection was removed (SQL, on accounts). Its history stays in the database, but
+# investments, contributions, and loans count live connections only: the bank may be connected again
+# under new ids.
+REMOVED = "(source='plaid' AND item_id IS NOT NULL AND item_id NOT IN (SELECT item_id FROM plaid_items))"
 
 
 def month_end(y: int, m: int) -> date:
@@ -96,6 +100,7 @@ def account_series(db: Database, today: date) -> list[dict]:
     (assets positive, debts negative) and where that value comes from."""
     with db.connect() as conn:
         accts = [dict(r) for r in conn.execute("SELECT * FROM accounts")]
+        removed = {r["account_id"] for r in conn.execute(f"SELECT account_id FROM accounts WHERE {REMOVED}")}
         links = defaultdict(list)
         for r in conn.execute("SELECT plaid_account_id, ynab_account_id FROM account_links"):
             links[r["plaid_account_id"]].append(r["ynab_account_id"])
@@ -141,7 +146,7 @@ def account_series(db: Database, today: date) -> list[dict]:
             suffix.reverse()  # suffix[i] = sum of transactions on back_days[i:] (money out positive)
             first_txn = back_days[0] if back_days else None
 
-            def value(day, hist=hist, yl=yl, now=now, back_days=back_days, suffix=suffix, first_txn=first_txn):
+            def value(day, hist=hist, yl=yl, now=now, back_days=back_days, suffix=suffix, first_txn=first_txn, kind=a["type"]):
                 h = hist.at(day)
                 if h:
                     return h[1], "plaid"
@@ -150,7 +155,7 @@ def account_series(db: Database, today: date) -> list[dict]:
                 ys = [s.at(day) for s in yl]
                 if any(ys):
                     return round(sum(v for _, v in filter(None, ys)), 2), "ynab"
-                if first_txn and day >= first_txn and a["type"] in ("depository", "credit"):
+                if first_txn and day >= first_txn and kind in ("depository", "credit"):
                     i = bisect.bisect_right(back_days, day)
                     return round(now + (suffix[i] if i < len(suffix) else 0.0), 2), "estimate"
                 return None, None
@@ -201,14 +206,14 @@ def account_series(db: Database, today: date) -> list[dict]:
             continue
         out.append({"id": aid, "name": label, "source": a["source"], "type": a.get("type"),
                     "subtype": a.get("subtype"), "debt": debt, "value": value,
-                    "included": a.get("in_net_worth") != 0,
+                    "included": a.get("in_net_worth") != 0, "removed": aid in removed,
                     "closed": a.get("subtype") == "closed" or a.get("visibility") == "archived"})
     return out
 
 
 def net_worth(db: Database, today: date) -> dict:
     """Month-end net worth from the first YNAB or Plaid record to today, plus today's accounts."""
-    series = account_series(db, today)
+    series = [s for s in account_series(db, today) if not (s["removed"] and s["type"] == "investment")]
     with db.connect() as conn:
         first = conn.execute("SELECT MIN(date) FROM transactions").fetchone()[0]
         first_manual = conn.execute("SELECT MIN(day) FROM manual_balances").fetchone()[0]
@@ -277,7 +282,8 @@ def classify(t: dict, kinds: dict[int, str], acct_types: dict[str, str]) -> tupl
     cat = t.get("category_info") or {}
     kind = kinds.get(cat.get("id"), "spending")
     amount = t["amount"]
-    if t.get("transfer") or kind == "transfer":
+    income = (t.get("bill") or {}).get("kind") == "income" and amount < 0   # a deposit tagged as recurring income
+    if t.get("transfer") or (kind == "transfer" and not income):
         peer_type = acct_types.get(t.get("transfer_peer_account") or "")
         if t.get("transfer") and peer_type == "investment":
             return "saving", amount
@@ -286,8 +292,8 @@ def classify(t: dict, kinds: dict[int, str], acct_types: dict[str, str]) -> tupl
         if not t.get("transfer") and (t.get("category_detail") or "") in INVESTMENT_TRANSFERS:
             return "saving", amount
         return None
-    if kind == "income" or ((t.get("bill") or {}).get("kind") == "income" and amount < 0):
-        return "income", -amount  # an Income category, or a deposit tagged as recurring income
+    if kind == "income" or income:
+        return "income", -amount
     if kind in ("saving", "debt"):
         return kind, amount
     return "spending", amount

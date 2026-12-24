@@ -22,7 +22,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from .db import Database
-from .insights import Series, account_series
+from .insights import REMOVED, Series, account_series
 from .ledger import list_transactions, resolve
 
 PERIODS = (("3m", "3M"), ("6m", "6M"), ("ytd", "YTD"), ("1y", "1Y"), ("all", "All"))
@@ -71,6 +71,7 @@ def counted_moves(rows: list[dict], choices: dict[str, int]) -> list[dict]:
 
 GAP_DAYS = 35   # a hand-entered balance further than this before a period's start can't anchor it
 IRA_SUBTYPES = {"ira", "roth"}          # Plaid subtypes under the personal IRA limit
+LIVE_IRA = f"source='plaid' AND subtype IN ({','.join('?' * len(IRA_SUBTYPES))}) AND NOT {REMOVED}"
 # Employee deferral limits (IRS). 403(b), 401(k), and 457(b) each have the plan limit; a 457(b)
 # has its own, separate from a 403(b) or 401(k). Catch-up amounts (age 50+) are not included.
 LIMITS = {
@@ -101,7 +102,8 @@ def period_start(key: str, today: date) -> date | None:
 
 def tracked(db: Database, today: date) -> list[dict]:
     """Accounts whose gains are tracked: Plaid investment accounts and accounts added by hand as
-    retirement or investment, unless switched off; plus any other account switched on."""
+    retirement or investment, unless switched off; plus any other account switched on. Not one whose
+    connection was removed."""
     with db.connect() as conn:
         choice = {r["account_id"]: r["track_returns"] for r in conn.execute(
             "SELECT account_id, track_returns FROM accounts WHERE track_returns IS NOT NULL")}
@@ -110,7 +112,7 @@ def tracked(db: Database, today: date) -> list[dict]:
         default = (s["source"] == "plaid" and s["type"] == "investment") or \
                   (s["source"] == "manual" and s["subtype"] in ("retirement", "investment"))
         on = choice.get(s["id"], 1 if default else 0)
-        if on and not s["debt"]:
+        if on and not s["debt"] and not s["removed"]:
             out.append(s)
     return out
 
@@ -183,17 +185,20 @@ def dietz(v0: float, v1: float, cash: list[tuple[str, float]], start: date, end:
 
 
 def _first_day(value, start: date, end: date) -> date | None:
-    """First day in (start, end] with a balance (monthly steps, then daily within the month)."""
+    """First day in (start, end] with a balance (monthly steps, the end day last, then daily within the
+    month)."""
     d = start + timedelta(days=1)
-    while d <= end:
+    while True:
+        d = min(d, end)
         if value(d.isoformat())[0] is not None:
             # back up day by day to the first one
             back = d - timedelta(days=1)
             while back > start and value(back.isoformat())[0] is not None:
                 back -= timedelta(days=1)
             return back + timedelta(days=1)
+        if d >= end:
+            return None
         d += timedelta(days=28)
-    return end if value(end.isoformat())[0] is not None else None
 
 
 def returns(db: Database, today: date) -> dict:
@@ -314,12 +319,11 @@ def ira_contributions(db: Database) -> list[dict]:
     the IRA's linked YNAB account. An IRA can also name a recurring bill (the monthly transfer from a
     cash account): transactions tagged with it count too, unless the IRA's own record already has
     the same amount within a few days."""
-    ira_marks = ",".join("?" * len(IRA_SUBTYPES))
     with db.connect() as conn:
         accts, bills = {}, {}
         for r in conn.execute(
                 f"SELECT account_id, COALESCE(display_name, name) AS name, contribution_bill FROM accounts "
-                f"WHERE source='plaid' AND subtype IN ({ira_marks})", tuple(IRA_SUBTYPES)):
+                f"WHERE {LIVE_IRA}", tuple(IRA_SUBTYPES)):
             accts[r["account_id"]] = r["name"]
             if r["contribution_bill"]:
                 bills[r["account_id"]] = r["contribution_bill"]
@@ -327,7 +331,7 @@ def ira_contributions(db: Database) -> list[dict]:
         rows = money_moved([dict(r) for r in conn.execute(
             "SELECT t.id, t.account_id, t.date, t.name, t.amount, t.type, t.subtype, t.tax_year, t.security_id "
             "FROM investment_txns t "
-            f"WHERE t.account_id IN (SELECT account_id FROM accounts WHERE source='plaid' AND subtype IN ({ira_marks})) "
+            f"WHERE t.account_id IN (SELECT account_id FROM accounts WHERE {LIVE_IRA}) "
             "ORDER BY t.date, t.id", tuple(IRA_SUBTYPES))])
         rows = [r for r in rows if r["amount"] < 0 and r["subtype"] in CONTRIBUTION_SUBTYPES]
         plaid_from = {r["account_id"]: r["d"] for r in conn.execute(
@@ -382,10 +386,9 @@ def limits(db: Database, today: date) -> dict:
     contribs = ira_contributions(db)
     with db.connect() as conn:
         plan = {(r["year"], r["plan"]): r["amount"] for r in conn.execute("SELECT * FROM plan_contributions")}
-        has_ira = conn.execute(f"SELECT COUNT(*) FROM accounts WHERE source='plaid' AND subtype IN "
-                               f"({','.join('?' * len(IRA_SUBTYPES))})", tuple(IRA_SUBTYPES)).fetchone()[0]
+        has_ira = conn.execute(f"SELECT COUNT(*) FROM accounts WHERE {LIVE_IRA}", tuple(IRA_SUBTYPES)).fetchone()[0]
         ira_without_activity = conn.execute(
-            f"SELECT COUNT(*) FROM accounts a WHERE source='plaid' AND subtype IN ({','.join('?' * len(IRA_SUBTYPES))}) "
+            f"SELECT COUNT(*) FROM accounts a WHERE {LIVE_IRA} "
             "AND NOT EXISTS (SELECT 1 FROM investment_txns t WHERE t.account_id = a.account_id)",
             tuple(IRA_SUBTYPES)).fetchone()[0]
     out = []
@@ -400,7 +403,7 @@ def limits(db: Database, today: date) -> dict:
     with db.connect() as conn:
         ira_accounts = [dict(r) for r in conn.execute(
             f"SELECT account_id AS id, COALESCE(display_name, name) AS name, contribution_bill AS bill FROM accounts "
-            f"WHERE source='plaid' AND subtype IN ({','.join('?' * len(IRA_SUBTYPES))}) ORDER BY name", tuple(IRA_SUBTYPES))]
+            f"WHERE {LIVE_IRA} ORDER BY name", tuple(IRA_SUBTYPES))]
     linked = any(a["bill"] for a in ira_accounts)
     return {"years": out, "has_ira": bool(has_ira), "ira_accounts": ira_accounts,
             "ira_needs_investments": bool(ira_without_activity) and not linked}

@@ -1,3 +1,4 @@
+# What the app uses itself.
 fastapi==0.168.3
 uvicorn==0.58.0
 httpx==0.29.0
@@ -8,3 +9,36 @@ jinja2==3.1.6
 python-multipart==0.0.37
 tzdata==2026.6
 anthropic==2.23.0
+
+# What those bring along, so nothing is installed that wasn't tested first. Dependabot raises both
+# parts together. Two are left out: pydantic and httpx2 each name the one exact version of
+# pydantic-core and httpcore2 they work with, and a line here would hold up every update whenever
+# one of those came out first. test_requirements.py says when a line is missing.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+cbor2==6.3.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+docstring-parser==0.18.0
+h11==0.16.0
+hpack==4.2.0
+httpcore==1.0.9
+httpx2==2.18.1
+hyperframe==6.2.1
+idna==3.22
+jiter==0.21.0
+markupsafe==3.0.4
+opentelemetry-api==1.46.2
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+pycparser==3.12
+pydantic==2.14.4
+pyopenssl==26.5.1
+sniffio==1.3.1
+starlette==1.11.2
+truststore==0.10.5
+typing-extensions==4.16.0
+typing-inspection==0.4.5

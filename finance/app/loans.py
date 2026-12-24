@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from .db import Database
-from .insights import MANUAL_DEBTS
+from .insights import MANUAL_DEBTS, REMOVED
 from .ledger import list_transactions, resolve
 
 PSLF_TARGET = 120
@@ -54,8 +54,8 @@ def loan_accounts(db: Database) -> list[dict]:
             "SELECT a.account_id, COALESCE(a.display_name, a.name) AS name, a.source, a.type, a.subtype, "
             "a.current_balance, l.rate, l.payment, l.pslf, l.pslf_count, l.pslf_as_of, l.bill_id, l.recert, l.original, "
             "l.account_id AS detailed FROM accounts a LEFT JOIN loans l ON l.account_id = a.account_id "
-            f"WHERE (a.source='manual' AND a.subtype IN ({','.join('?' * len(MANUAL_DEBTS))})) "
-            "OR (a.source='plaid' AND a.type='loan') OR l.account_id IS NOT NULL",
+            f"WHERE ((a.source='manual' AND a.subtype IN ({','.join('?' * len(MANUAL_DEBTS))})) "
+            f"OR (a.source='plaid' AND a.type='loan') OR l.account_id IS NOT NULL) AND NOT {REMOVED}",
             tuple(MANUAL_DEBTS))]
         latest = {r["account_id"]: (r["day"], r["balance"]) for r in conn.execute(
             "SELECT account_id, day, balance FROM manual_balances m WHERE day = "

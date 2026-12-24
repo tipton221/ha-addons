@@ -129,6 +129,19 @@ def test_leave_out_of_averages_in_the_editor_and_search(tmp_path, monkeypatch):
         assert c.get("/api/search?noavg=1").json()["groups"] == []
 
 
+def test_months_say_how_much_is_left_out_of_averages(tmp_path, monkeypatch):
+    """The app draws the average line itself, so it needs each month's spending without the marked part."""
+    from test_app import insights_clock
+    insights_clock(monkeypatch, 2026, 12, 20)
+    db, app = client_with(tmp_path, monkeypatch, [spend("a", "2026-11-01", "Book Barn", 100), spend("b", "2026-11-04", "Sofa Store", 900),
+                                                  spend("c", "2026-12-02", "Toy Town", 30)], CARD)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        c.post("/api/transactions/plaid/b", json={"no_average": True}, headers=H)
+        months = {m["m"]: (m["spending"], m["no_average"]) for m in c.get("/api/insights").json()["months"]}
+        assert months == {"2026-11": (1000.0, 900.0), "2026-12": (30.0, 0)}
+
+
 def test_left_out_mark_moves_from_pending_to_posted(tmp_path):
     db = Database(tmp_path / "f.db")
     seed_item(db)
