@@ -128,6 +128,77 @@ def test_reviews_are_written_once_until_something_changes(tmp_path):
     assert fake.asked[0]["model"] == MODEL and fake.asked[0]["output_config"]["effort"] == "medium"
 
 
+def test_answers_that_cannot_be_used_stop_after_three_days(tmp_path):
+    """They cost money too: one a day and three in all, until the month's notes change or it ends."""
+    import asyncio
+    db = Database(tmp_path / "f.db")
+    history(db)
+    fake = FakeClaude(ANSWER, stop="max_tokens")
+    claude = Claude(db, tmp_path / "claude.key", lambda: "2026-10", fake)
+
+    def sync(day):
+        """What a sync right after a restart asks for, and what October's card says then."""
+        rv, rows, n = reviews.Reviews(db, claude), resolve(db, list_transactions(db, limit=0)), len(fake.asked)
+        flow = monthly(db, rows, day)["months"]
+        for job in rv.due(reviews.entries(db, rows), flow, day, []):
+            assert asyncio.run(rv.write(job, day.isoformat()))     # it goes on with the next month
+        return len(fake.asked) - n, rv.why_not("2026-10", [m["m"] for m in flow if m["cats"]], reviews.notes(db), day)
+    tomorrow = "Claude couldn't finish this month. It tries again tomorrow."
+    assert sync(date(2026, 10, 12)) == (1, tomorrow) and sync(date(2026, 10, 12)) == (0, tomorrow)
+    assert sync(date(2026, 10, 13)) == (1, tomorrow)
+    fake.stop, fake.answers = "end_turn", [{"headline": "", "reasons": [], "watch": []}]   # whole, with nothing in it
+    done = (0, "Claude tried 3 times and couldn't explain this month. Add or change the note below to ask again.")
+    assert sync(date(2026, 10, 14)) == (1, done[1])
+    assert [sync(date(2026, 10, d)) for d in range(15, 32)] == [done] * 17
+    assert sync(date(2026, 11, 1)) == (1, tomorrow)                # the month ended, so it's a new question
+    reviews.set_note(db, "2026-10", "Moved")
+    assert sync(date(2026, 11, 1)) == (1, tomorrow)                # and a note doesn't wait
+    fake.answers = [ANSWER]
+    assert sync(date(2026, 11, 2))[0] == 1 and "2026-10" in reviews.saved(db) and reviews.failed(db) == {}
+
+
+def test_a_month_without_a_review_says_why(tmp_path, monkeypatch):
+    import time
+
+    from app.main import create_app
+    from test_app import insights_clock, make_settings
+    signed_in_client(tmp_path, monkeypatch)
+    db = Database(tmp_path / "finance.db")
+    history(db)
+    seed(db, [("n1", "card", "2026-11-04", "NEW FLAT", "New Flat", 1800, 0, "RENT_AND_UTILITIES", "X", 1),
+              ("n2", "card", "2026-11-12", "CORNER MARKET", "Corner Market", 90, 0, "FOOD_AND_DRINK", "X", 1),
+              ("d1", "card", "2026-12-01", "NEW FLAT", "New Flat", 1800, 0, "RENT_AND_UTILITIES", "X", 1)], accounts=[])
+    insights_clock(monkeypatch, 2026, 12, 3)
+    fake = FakeClaude(anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x")))
+    app = create_app(make_settings(tmp_path, monkeypatch), background_sync=False, claude_client=fake)
+
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+
+        def why(asked, path="/api/claude", body=None):
+            c.post(path, json=body or {}, headers=H)
+            for _ in range(100):
+                if len(fake.asked) >= asked and not c.get("/api/claude").json()["writing"]:
+                    assert len(fake.asked) == asked
+                    return {m["m"]: m["no_review"] for m in c.get("/api/insights").json()["months"]}
+                time.sleep(0.05)
+            raise AssertionError("still writing")
+        months = why(1)                                            # it stops when nobody answers
+        assert months["2026-11"] == months["2026-10"] == "Couldn't reach Claude. It tries again after the next sync."
+        assert months["2026-12"] == "Claude looks at a new month from the 5th on."
+        assert months["2026-07"] == "There are too few months before this one to compare it with."
+        fake.answers, fake.stop = [ANSWER], "max_tokens"
+        months = why(3)                                            # an answer that can't be used doesn't stop the others
+        assert months["2026-11"] == months["2026-10"] == "Claude couldn't finish this month. It tries again tomorrow."
+        fake.stop = "end_turn"
+        months = why(4, "/api/insights/note", {"m": "2026-11", "text": "First month in the new flat"})
+        assert months["2026-11"] is None and months["2026-10"] is not None
+        db.set_kv("claude_usage", json.dumps({"2026-12": {"insights": 10.0}}))
+        months = why(4)
+        assert months["2026-10"] == "This month's $10 for Claude is used up. It goes on next month."
+        assert set(why(4, body={"insights": False}).values()) == {None}
+
+
 def test_limit_switches_and_failures(tmp_path):
     import asyncio
     db = Database(tmp_path / "f.db")

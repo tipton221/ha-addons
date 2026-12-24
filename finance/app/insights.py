@@ -252,13 +252,14 @@ def net_worth(db: Database, today: date) -> dict:
         if not s["included"]:
             excluded.append({"id": s["id"], "name": s["name"], "value": v, "debt": s["debt"]})
             continue
-        if v is None or (s["closed"] and abs(v) < 0.005):
+        # One entered by hand is listed without a balance too (None): there's nowhere else to enter one.
+        if (v is None and s["source"] != "manual") or (v is not None and s["closed"] and abs(v) < 0.005):
             continue
         accounts.append({"id": s["id"], "name": s["name"], "value": v, "source": src, "debt": s["debt"],
                          "editable": s["source"] in ("manual", "ynab"), "manual": s["source"] == "manual",
                          "subtype": s["subtype"], "transit": shift,
                          "kind": MANUAL_KINDS.get(s["subtype"] or "") if s["source"] == "manual" else None})
-    accounts.sort(key=lambda x: (x["debt"], -abs(x["value"])))
+    accounts.sort(key=lambda x: (x["debt"], -abs(x["value"] or 0)))
     excluded.sort(key=lambda x: x["name"].lower())
     return {"points": points, "accounts": accounts, "excluded": excluded, "now": points[-1] if points else None}
 
@@ -349,6 +350,7 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
         m = months.get(k) or {"income": 0.0, "spending": 0.0, "saving": 0.0, "debt": 0.0, "cats": {},
                               "count": 0, "biggest": [], "once": {}, "shops": {}, "early": {}}
         kept = m["income"] - m["spending"] - m["debt"]
+        rate = round(100 * kept / m["income"]) if m["income"] > 0 else None
         big = sorted(m["biggest"], key=lambda x: -x[0])
         by_cat: dict[str, list] = {}
         for a, t in big:
@@ -358,7 +360,8 @@ def monthly(db: Database, rows: list[dict], today: date) -> dict:
         out.append({
             "m": k, "income": round(m["income"], 2), "spending": round(m["spending"], 2),
             "saving": round(m["saving"], 2), "debt": round(m["debt"], 2), "kept": round(kept, 2),
-            "rate": round(100 * kept / m["income"]) if m["income"] > 0 else None,
+            # The share of income kept: past twice the income, a percentage says nothing.
+            "rate": rate if rate is not None and rate >= -100 else None,
             "cats": {str(c): round(v, 2) for c, v in m["cats"].items() if abs(v) >= 0.005},
             "biggest": [{"name": t["display_name"], "amount": round(a, 2), "date": t["date"],
                          "cat": (t.get("category_info") or {}).get("id")} for a, t in big[:3]],

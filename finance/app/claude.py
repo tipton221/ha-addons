@@ -42,6 +42,7 @@ class Claude:
         self.db, self.key_path, self._month, self._client = db, key_path, month, client
         self._injected = client is not None
         self.last_error: str | None = None
+        self.paid = False   # whether the call that just returned was answered, so it cost money, used or not
 
     # ---------- the key ----------
     @property
@@ -110,6 +111,7 @@ class Claude:
     async def ask(self, feature: str, system: str, user: str, schema: dict, effort: str, max_tokens: int,
                   timeout: float) -> dict | None:
         """One answer in the schema's shape, or None (last_error says why)."""
+        self.paid = False
         if not self.ready(feature):
             return None
         try:
@@ -128,16 +130,16 @@ class Claude:
             return self._failed("Couldn't reach Claude")
         self._spent(feature, r.usage)
         if r.stop_reason != "end_turn":
-            return self._failed(f"Claude stopped early ({r.stop_reason})")
+            return self._failed(f"Claude stopped early ({r.stop_reason})", paid=True)
         text = next((b.text for b in reversed(r.content) if b.type == "text"), "")
         try:
             out = json.loads(text)
         except ValueError:
-            return self._failed("Claude's answer couldn't be read")
-        self.last_error = None
+            return self._failed("Claude's answer couldn't be read", paid=True)
+        self.last_error, self.paid = None, True
         return out if isinstance(out, dict) else None
 
-    def _failed(self, why: str) -> None:
-        self.last_error = why
+    def _failed(self, why: str, paid: bool = False) -> None:
+        self.last_error, self.paid = why, paid
         log.warning("%s", why)
         return None
