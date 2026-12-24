@@ -2120,20 +2120,20 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     continue
                 if p["gain"] is None:
                     gain = None
-                    note = f"Needs a balance near {shortdate(p['needs'])}"
+                    note = "Needs a new balance" if p["needs"] == today_s else f"Needs a balance near {shortdate(p['needs'])}"
                     table.append({"period": labels[k], "needs": note})
                 else:
                     gain = signed_money(p["gain"]) + (f" · {pct_text(p['pct'])}" if p["pct"] is not None else "")
                     note = f"{money(p['put_in'])} put in" if p["put_in"] else "Nothing put in"
                     table.append({"period": labels[k], "put_in": money(p["put_in"]), "gain": signed_money(p["gain"]),
-                                  "up": p["gain"] >= 0, "pct": pct_text(p["pct"]) if p["pct"] is not None else "—"})
+                                  "up": p["gain"] >= 0, "pct": pct_text(p["pct"]) if p["pct"] is not None else None})
                 if p.get("since"):
                     note += f" · since {shortdate(p['since'])}"
                 lines.append({"period": k, "gain": None if new else gain, "up": (p["gain"] or 0) >= 0, "note": note})
             hint = f"History starts {shortdate(a['first'])}."
             if a["id"] in balances:
                 hint += (" Gains use the balances you entered. A period needs one from within about a month "
-                         "before it starts.")
+                         "before it starts, and one after.")
             holdings = []
             for h in a["holdings"]:
                 cash = h.get("kind") == "cash" or (h.get("ticker") or "").startswith("CUR:")
@@ -2158,7 +2158,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                  "counts": ("Counts as put in" if t["amount"] < 0 else "Counts as taken out")
                                            if t.get("counted") else None})
             accounts.append({"id": a["id"], "name": a["name"], "value": money(a["value"]),
-                             "note": "History starts today; gains show from tomorrow" if new else None,
+                             "note": "History starts today; gains show from tomorrow"
+                                     if new and a["id"] not in balances else None,
                              "periods": lines, "table": table, "hint": hint, "holdings": holdings, "activity": activity})
         return {"value": money(inv["value"]), "periods": periods, "totals": totals,
                 "chart": inv["chart"], "starts": [{"period": k, "day": v} for k, v in inv["starts"].items()],
