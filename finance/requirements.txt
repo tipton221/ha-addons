@@ -1,5 +1,5 @@
 # What the app uses itself.
-fastapi==0.168.3
+fastapi==0.168.4
 uvicorn==0.58.0
 httpx==0.29.0
 h2==4.4.1
@@ -8,7 +8,7 @@ pyjwt[crypto]==2.15.1
 jinja2==3.1.6
 python-multipart==0.0.37
 tzdata==2026.6
-anthropic==2.23.0
+anthropic==2.24.0
 
 # What those bring along, so nothing is installed that wasn't tested first. Dependabot raises both
 # parts together. Two are left out: pydantic and httpx2 each name the one exact version of
