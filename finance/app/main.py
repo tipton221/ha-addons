@@ -45,7 +45,7 @@ from . import ask as plain_search, credits as card_credits, reviews as month_rev
 from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
 from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
-from .webhooks import Verifier
+from .webhooks import Verifier, read_body
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("finance")
@@ -372,8 +372,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def plaid_webhook(request: Request) -> Response:
         """Plaid has new data (or news about a connection): sync soon. One sync covers a burst."""
         nonlocal webhook_task
-        body = await request.body()
-        if verifier is None or not await verifier.verify(request.headers.get("plaid-verification"), body):
+        token = request.headers.get("plaid-verification")
+        if verifier is None or not token:
+            return JSONResponse({"error": "not verified"}, status_code=401)
+        body = await read_body(request)
+        if body is None:
+            return JSONResponse({"error": "too large"}, status_code=413)
+        if not await verifier.verify(token, body):
             return JSONResponse({"error": "not verified"}, status_code=401)
         try:
             item_id = str(json.loads(body).get("item_id") or "")
@@ -2580,6 +2585,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         noted = month_reviews.notes(db)
         months = [{"m": m["m"], "review": review_json(written.get(m["m"]), m["m"]), "note": noted.get(m["m"]),
                    "label": month_short(m["m"]), "income": m["income"], "spending": m["spending"],
+                   # Spending marked "leave out of averages": in the total, not in the average the app draws.
+                   "no_average": round(sum(m["once"].values()), 2),
                    "saving": m["saving"], "debt": m["debt"], "kept": m["kept"], "rate": m["rate"],
                    "search": search_path(m["m"], None), "categories": cat_rows(m), "unusual": odd[m["m"]]} for m in flow[-12:]]
         tracked = {a["id"] for a in inv["accounts"]}

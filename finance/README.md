@@ -42,6 +42,16 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.76:
+
+- Investments, IRA contributions, and loans count live connections only. The history of a removed one is kept, and the same bank connected again counts once.
+- Net worth works out the months before each bank account's first saved balance, whatever kind of account was added last.
+- A deposit tagged as recurring income counts as income in any category. Money moved between two accounts here still doesn't.
+- Months say how much of their spending is marked "Leave out of averages" (`no_average`), for the app's average line.
+- A new investment account's history starts on the day of its first balance.
+- Every Python package has a fixed version, and a test sets up a passkey and signs in with it, with nothing replaced.
+- A webhook message is read only when it's signed and no longer than 64 KB.
+
 Version 2.2.75:
 
 - A bill whose charge hasn't come stays due for a week after its date, counted in what's left until payday and marked "Expected Jan 1, not here yet" (`late` in `/api/bills` and `/api/inbox`). Before, it moved to its next date the day after.

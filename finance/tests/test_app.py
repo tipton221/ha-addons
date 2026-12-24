@@ -1041,6 +1041,32 @@ def test_net_worth_joins_ynab_history_plaid_and_manual(tmp_path, monkeypatch):
     assert names["Retirement Plan"]["source"] == "manual" and names["Car loan"]["value"] == -4000
 
 
+def test_net_worth_before_the_first_balance_whatever_was_added_last(tmp_path, monkeypatch):
+    """Months before a bank account's first saved balance are worked out from its transactions, also when
+    the last account added is one entered by hand, an investment, or a loan."""
+    from datetime import date
+    from app.insights import net_worth
+    rows = [("a", "chk", "2026-08-03", "SHOP", "Shop", 100.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("b", "chk", "2026-10-20", "SHOP", "Shop", 50.0, 0, "GENERAL_MERCHANDISE", "X", 1),
+            ("c", "card", "2026-10-21", "SHOP", "Shop", 30.0, 0, "GENERAL_MERCHANDISE", "X", 1)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("chk", "Checking", "depository", 900.0, 900.0),
+                                                       ("card", "Card A", "credit", 30.0, None)])
+    with db.connect() as conn:   # the first balances saved, in November
+        conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES ('chk', '2026-11-01', 900)")
+        conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES ('card', '2026-11-01', 30)")
+
+    def early():
+        return [(p["m"], p["net"]) for p in net_worth(db, date(2026, 11, 15))["points"][:3]]
+    before = early()
+    assert before == [("2026-08", 950.0), ("2026-09", 950.0), ("2026-10", 870.0)]
+    for aid, source, kind, sub in (("manual:car", "manual", "asset", "property"), ("brk", "plaid", "investment", "brokerage"),
+                                   ("ln", "plaid", "loan", "auto")):
+        with db.connect() as conn:
+            conn.execute("INSERT INTO accounts (account_id, source, item_id, name, type, subtype, current_balance) "
+                         "VALUES (?, ?, 'i1', ?, ?, ?, 0)", (aid, source, aid, kind, sub))
+        assert early() == before, aid
+
+
 def test_monthly_cash_flow_buckets(tmp_path, monkeypatch):
     from datetime import date
     from app.insights import monthly
@@ -1081,6 +1107,32 @@ def test_monthly_cash_flow_buckets(tmp_path, monkeypatch):
         assert r.status_code == 200
     flow = monthly(db, resolve(db, list_transactions(db, limit=0)), date(2026, 10, 31))["months"]
     assert flow[-1]["spending"] == 0 and flow[-1]["saving"] == 780.0
+
+
+def test_recurring_income_counts_in_a_transfer_category(tmp_path, monkeypatch):
+    """Money a friend sends each month comes in as a transfer. Tagged as recurring income, it's income;
+    money moved between two accounts here still isn't."""
+    from datetime import date
+    from app.insights import monthly
+    from app.ledger import list_transactions, resolve
+    rows = [("share", "chk", "2026-10-02", "FRIEND SHARE", "Friend Share", -100.0, 0, "TRANSFER_IN", "TRANSFER_IN_ACCOUNT_TRANSFER", 1),
+            ("sent", "chk", "2026-10-03", "FRIEND SHARE", "Friend Share", 20.0, 0, "TRANSFER_OUT", "TRANSFER_OUT_ACCOUNT_TRANSFER", 1),
+            ("in", "chk", "2026-10-05", "FROM SAVINGS", None, -300.0, 0, "TRANSFER_IN", "TRANSFER_IN_ACCOUNT_TRANSFER", 1),
+            ("out", "sav", "2026-10-05", "TO CHECKING", None, 300.0, 0, "TRANSFER_OUT", "TRANSFER_OUT_ACCOUNT_TRANSFER", 1)]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("chk", "Checking", "depository", 0, 0),
+                                                       ("sav", "Savings", "depository", 0, 0)])
+    with db.connect() as conn:
+        conn.execute("UPDATE transactions SET transfer_peer='out' WHERE id='in'")
+        conn.execute("UPDATE transactions SET transfer_peer='in' WHERE id='out'")
+
+    def october():
+        m = monthly(db, resolve(db, list_transactions(db, limit=0)), date(2026, 10, 31))["months"]
+        return (m[-1]["income"], m[-1]["spending"], m[-1]["saving"]) if m else None
+    assert october() is None   # only transfers so far
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence, kind) VALUES ('Friend share', 'friend share', 100, 'monthly', 'income')")
+        conn.execute("UPDATE transactions SET bill_id=(SELECT id FROM bills) WHERE id='share'")
+    assert october() == (100.0, 0.0, 0.0)
 
 
 def test_manual_accounts_and_balances_api(tmp_path, monkeypatch):
@@ -1435,6 +1487,86 @@ def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
         assert plan["amount"] == 6120.5 and plan["limit"] == 24500
         page = c.get("/insights").text
         assert "Contribution limits" in page and "Investments" in page
+
+
+def test_new_investment_account_says_when_its_history_starts(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from app.investments import returns
+    db, app = client_with(tmp_path, monkeypatch, [], [("brk", "Test Brokerage", "investment", 1000.0, None)])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES ('brk', '2026-11-03', 1000)")
+    for n in range(40):
+        day = D(2026, 11, 3) + timedelta(days=n)
+        r = returns(db, day)
+        assert r["accounts"][0]["first"] == "2026-11-03" and r["chart"][0]["d"] == "2026-11-03", day
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        insights_clock(monkeypatch, 2026, 11, 3)
+        acct = c.get("/api/insights").json()["investments"]["accounts"][0]
+        assert acct["note"] == "History starts today; gains show from tomorrow"
+        insights_clock(monkeypatch, 2026, 11, 5)
+        acct = c.get("/api/insights").json()["investments"]["accounts"][0]
+        assert acct["note"] is None and "Nov 3" in acct["hint"]
+
+
+def test_removed_investment_connection_stops_counting(tmp_path, monkeypatch):
+    """Its history stays, but it counts nowhere: not in Investments, contributions, loans, or net worth.
+    The same bank connected again comes with new ids, and counts once."""
+    from app.investments import limits, returns
+    db, app = client_with(tmp_path, monkeypatch, [], [("chk", "Checking", "depository", 900.0, 900.0)])
+
+    def connect(item, n):
+        with db.connect() as conn:
+            conn.execute("INSERT INTO plaid_items (item_id, access_token, institution, products, investments) "
+                         "VALUES (?, 't', 'Test Brokerage', 'investments', 'on')", (item,))
+            for aid, name, kind, sub, bal in ((f"roth{n}", "Test Roth IRA", "investment", "roth", 5600.0),
+                                              (f"study{n}", "Test Study Loan", "loan", "student", 900.0)):
+                conn.execute("INSERT INTO accounts (account_id, source, item_id, name, type, subtype, current_balance) "
+                             "VALUES (?, 'plaid', ?, ?, ?, ?, ?)", (aid, item, name, kind, sub, bal))
+            for day, bal in (("2026-10-01", 5000), ("2026-11-14", 5600)):
+                conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES (?, ?, ?)",
+                             (f"roth{n}", day, bal))
+            conn.execute("INSERT INTO investment_txns (id, account_id, date, name, amount, type, subtype) "
+                         "VALUES (?, ?, '2026-10-15', 'Contribution', -250, 'cash', 'contribution')", (f"c{n}", f"roth{n}"))
+
+    def shown(c):
+        d = c.get("/api/insights").json()
+        inv = d["investments"]
+        return {"value": inv and inv["value"], "chart": inv and inv["chart"][-1]["v"],
+                "accounts": [a["id"] for a in inv["accounts"]] if inv else [], "loans": [l["id"] for l in d["loans"]],
+                "ira": d["limits"]["years"][0]["ira_line"].split(" of ")[0],
+                "ira_accounts": [a["id"] for a in d["limits"]["ira_accounts"]], "assets": d["networth"]["now"]["assets"],
+                "left_out": [a["id"] for a in d["networth"]["excluded"]]}
+
+    insights_clock(monkeypatch, 2026, 11, 15)
+    connect("i2", 1)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        with db.connect() as conn:   # a net worth chart needs a first day
+            conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, pending, reviewed) "
+                         "VALUES ('plaid', 't1', 'chk', '2026-10-01', 'SHOP', 5, 0, 1)")
+        first = shown(c)
+        assert first == {"value": "$5,600.00", "chart": 5600.0, "accounts": ["roth1"], "loans": ["study1"], "ira": "$250.00",
+                         "ira_accounts": ["roth1"], "assets": 6500.0, "left_out": []}
+
+        assert c.post("/api/plaid/items/i2/remove", headers=H).status_code == 200
+        gone = shown(c)
+        assert gone == {"value": None, "chart": None, "accounts": [], "loans": [], "ira": "$0.00", "ira_accounts": [],
+                        "assets": 900.0, "left_out": ["study1"]}
+        # Not even when it was asked for: its balance is no longer updated.
+        c.post("/api/accounts/roth1/track", json={"track": True}, headers=H)
+        c.post("/api/accounts/roth1/net-worth", json={"include": True}, headers=H)
+        assert shown(c) == gone
+
+        connect("i3", 2)
+        again = shown(c)
+        assert {**again, "left_out": []} == {**first, "accounts": ["roth2"], "loans": ["study2"], "ira_accounts": ["roth2"]}
+    r = returns(db, D(2026, 11, 15))
+    assert r["value"] == 5600.0 and r["totals"]["ytd"]["gain"] == 350.0
+    assert limits(db, D(2026, 11, 15))["years"][0]["ira"] == 250.0
+    with db.connect() as conn:   # the history itself is kept
+        assert conn.execute("SELECT COUNT(*) FROM balance_history WHERE account_id='roth1'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM investment_txns WHERE account_id='roth1'").fetchone()[0] == 1
 
 
 def test_contributions_count_once_and_dividends_are_left_out(tmp_path, monkeypatch):
@@ -2533,6 +2665,48 @@ def test_plaid_webhook_verified_then_sync(tmp_path, monkeypatch):
         c.cookies.set("finance_session", "tok")
         assert "last" in c.get("/api/accounts").json()["plaid_updates"]
     assert settings.plaid_webhook_url == "https://finance.example.com/plaid/webhook"
+
+
+def test_plaid_webhook_reads_only_a_signed_message_of_a_sensible_size(tmp_path, monkeypatch):
+    """The rest is turned away without being read to its end, whether or not it says how long it is."""
+    import jwt as _jwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+    asked = []
+
+    class KeyPlaid(FakePlaid):
+        async def webhook_key(self, key_id):
+            asked.append(key_id)
+            raise PlaidError(400, {"error_code": "INVALID_WEBHOOK_VERIFICATION_KEY_ID"})
+
+    app = create_app(make_settings(tmp_path, monkeypatch), plaid=KeyPlaid([]), background_sync=False)
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    def post(kid=None, length=None, chunks=10_000):
+        """A message of 16 KB pieces: (the answer's status, how many pieces were read)."""
+        headers = [(b"plaid-verification", _jwt.encode({}, key, algorithm="ES256", headers={"kid": kid}).encode())] if kid else []
+        headers += [(b"content-length", str(length).encode())] if length is not None else []
+        read, sent = [], []
+
+        async def receive():
+            read.append(1)
+            assert len(read) < 100, "kept reading"
+            return {"type": "http.request", "body": b"x" * 16384, "more_body": len(read) < chunks}
+
+        async def send(message):
+            sent.append(message)
+        scope = {"type": "http", "http_version": "1.1", "method": "POST", "scheme": "https", "path": "/plaid/webhook",
+                 "raw_path": b"/plaid/webhook", "query_string": b"", "headers": headers, "client": None, "server": None}
+        asyncio.run(app(scope, receive, send))
+        return sent[0]["status"], len(read)
+
+    assert post(length=300) == (401, 0) and post() == (401, 0)          # not signed: not read
+    assert post("k1", length=100_000_000) == (413, 0)                   # it says it's too long
+    assert post("k1") == (413, 5) and post("k1", length=300) == (413, 5)  # it doesn't, but it is
+    assert post("k1", length="many") == (413, 0) and asked == []
+    assert post("k1", length=65536, chunks=4) == (401, 4) and asked == ["k1"]  # 64 KB is read, and checked
+    for i in range(20):  # and Plaid isn't asked about one key after another
+        assert post(f"other{i}", length=16384, chunks=1) == (401, 1)
+    assert len(asked) == 5
 
 
 def test_merchant_rule_follows_a_pending_charge_that_posts_under_another_description(tmp_path):
