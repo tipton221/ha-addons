@@ -1312,6 +1312,105 @@ def test_investment_returns_leave_out_money_put_in(tmp_path, monkeypatch):
     assert r["value"] == 18600.0 and r["totals"]["ytd"]["value"] == 18600.0
 
 
+def insights_clock(monkeypatch, year, month, day):
+    """The server's date, for what /api/insights shows on a given day."""
+    import app.main as main_mod
+    from datetime import datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(year, month, day, 12, tzinfo=tz)
+    monkeypatch.setattr(main_mod, "datetime", Clock)
+
+
+def new_year_accounts(tmp_path, monkeypatch):
+    """A plan entered by hand, last on December 12, 2026, and a connected account with a balance every
+    few days across the new year."""
+    db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 5700.0, None)])
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET subtype='roth' WHERE account_id='roth'")
+        conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype) VALUES "
+                     "('manual:plan', 'manual', 'Test Plan', 'asset', 'retirement')")
+        for day, bal in (("2025-12-05", 10000), ("2026-07-01", 12000), ("2026-12-12", 13000)):
+            conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES ('manual:plan', ?, ?)", (day, bal))
+        for day, bal in (("2026-09-30", 5000), ("2026-12-29", 5580), ("2026-12-31", 5600), ("2027-01-02", 5620),
+                         ("2027-01-08", 5700)):
+            conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES ('roth', ?, ?)", (day, bal))
+    return db, app
+
+
+def test_year_to_date_at_the_new_year(tmp_path, monkeypatch):
+    """In January an account entered by hand has one balance for the year at first: its gain isn't known
+    and it stays out of the total. The chart starts at December 31, the balance the year is measured from."""
+    from app.investments import returns
+    db, _ = new_year_accounts(tmp_path, monkeypatch)
+
+    def ytd(day):
+        r = returns(db, day)
+        start = r["starts"]["ytd"]
+        return ({a["id"]: a["periods"]["ytd"] for a in r["accounts"]}, r["totals"]["ytd"],
+                [(p["d"], p["v"]) for p in r["chart"] if p["d"] >= start])
+
+    accts, total, chart = ytd(D(2026, 12, 31))
+    assert accts["manual:plan"]["gain"] == 3000.0 and accts["roth"]["since"] == "2026-09-30"
+    assert total["gain"] == 3600.0 and not total["partial"]
+    assert chart[0] == ("2025-12-31", 10000.0) and chart[-1] == ("2026-12-31", 18600.0)
+
+    for day, balance in ((D(2027, 1, 1), 5600.0), (D(2027, 1, 2), 5620.0), (D(2027, 1, 8), 5700.0)):
+        accts, total, chart = ytd(day)
+        plan = accts["manual:plan"]
+        assert plan["gain"] is None and plan["pct"] is None and plan["needs"] == day.isoformat()
+        assert accts["roth"]["gain"] == round(balance - 5600, 2) and accts["roth"]["since"] is None
+        assert total == {"gain": round(balance - 5600, 2), "pct": round(100 * (balance - 5600) / 5600, 2),
+                         "value": balance, "partial": True}
+        assert chart[0] == ("2026-12-31", 18600.0) and chart[-1] == (day.isoformat(), 13000 + balance)
+        assert len(chart) > 1
+
+    # A balance entered in the new year is the second one, so the year can be measured again.
+    with db.connect() as conn:
+        conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES ('manual:plan', '2027-01-08', 13250)")
+    accts, total, _ = ytd(D(2027, 1, 8))
+    assert accts["manual:plan"]["gain"] == 250.0 and total["gain"] == 350.0 and not total["partial"]
+
+
+def test_new_year_investments_json(tmp_path, monkeypatch):
+    insights_clock(monkeypatch, 2027, 1, 2)
+    db, app = new_year_accounts(tmp_path, monkeypatch)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        inv = c.get("/api/insights").json()["investments"]
+        plan = next(a for a in inv["accounts"] if a["id"] == "manual:plan")
+        line = next(p for p in plan["periods"] if p["period"] == "ytd")
+        assert line["gain"] is None and line["note"] == "Needs a new balance"
+        assert next(t for t in plan["table"] if t["period"] == "YTD")["needs"] == "Needs a new balance"
+        total = next(t for t in inv["totals"] if t["period"] == "ytd")
+        assert total["line"] == "+$20.00 · +0.36%" and total["partial"]
+        # Only accounts entered by hand, none with a balance this year: no total instead of a made-up 0%.
+        with db.connect() as conn:
+            conn.execute("UPDATE accounts SET track_returns=0 WHERE account_id='roth'")
+        inv = c.get("/api/insights").json()["investments"]
+        assert [t["period"] for t in inv["totals"]] == ["6m", "1y", "all"] and inv["value"] == "$13,000.00"
+
+
+def test_one_balance_entered_by_hand_has_no_gain_yet(tmp_path, monkeypatch):
+    from app.investments import returns
+    db, app = client_with(tmp_path, monkeypatch, [], [])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        insights_clock(monkeypatch, 2026, 11, 20)
+        new = c.post("/api/manual-accounts", json={"name": "Test Plan", "kind": "retirement", "balance": "1,000",
+                                                   "day": "2026-11-20"}, headers=H).json()["id"]
+        acct = c.get("/api/insights").json()["investments"]["accounts"][0]
+        assert acct["note"] is None and {p["note"] for p in acct["periods"]} == {"Needs a new balance"}
+        r = returns(db, D(2026, 12, 20))
+        assert r["totals"] == {} and all(p["gain"] is None for p in r["accounts"][0]["periods"].values())
+        with db.connect() as conn:
+            conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES (?, '2026-12-20', 1100)", (new,))
+        r = returns(db, D(2026, 12, 20))
+        assert r["totals"]["ytd"]["gain"] == 100.0 and r["accounts"][0]["periods"]["ytd"]["since"] == "2026-11-20"
+
+
 def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
     from app.investments import limits
     db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 0.0, None)])
