@@ -342,8 +342,8 @@ def test_payday_waits_for_the_paycheck(tmp_path):
     payday, following = date(2026, 12, 25), date(2027, 1, 8)
     assert on(24) == (payday, False, [])
     assert on(25) == (payday, True, ["Today"])      # it's payday, but the money isn't there
-    assert on(28) == (payday, True, [])             # still late
-    assert on(30) == (payday, True, ["Later"])      # what's due that day still comes out of this money
+    assert on(28) == (payday, True, ["Today"])      # still late, and so is the bill
+    assert on(30) == (payday, True, ["Today", "Later"])  # what's due that day still comes out of this money
     assert coverage(db, SEMI, date(2027, 1, 5))["payday"] == following  # given up on after ten days
     with db.connect() as conn:                      # a small refund from the employer isn't the paycheck
         conn.execute("INSERT INTO transactions (source, id, account_id, date, name, merchant, amount, pending) "
@@ -355,6 +355,106 @@ def test_payday_waits_for_the_paycheck(tmp_path):
     with db.connect() as conn:                      # a day early too
         conn.execute("UPDATE transactions SET date='2026-12-24' WHERE id='small'")
     assert on(24)[:2] == (following, False) and on(25)[:2] == (following, False)
+
+
+def shop(tid, day, name, amount, pending=0):
+    return (tid, "chk", day, name.upper(), name, amount, pending, "RENT_AND_UTILITIES", "X", 1)
+
+
+def add_bill(db, name, amount, cadence="monthly", **more):
+    cols = {"name": name, "match": name.lower(), "amount": amount, "cadence": cadence, **more}
+    with db.connect() as conn:
+        conn.execute(f"INSERT INTO bills ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", tuple(cols.values()))
+
+
+def test_late_bill_stays_due_for_a_week(tmp_path):
+    """Rent due on a bank holiday posts days later. Until it does it's still due, so what's left doesn't jump."""
+    db = Database(tmp_path / "f.db")
+    seed(db, [shop("r1", "2026-10-01", "Maple Rent", 2000), shop("r2", "2026-11-02", "Maple Rent", 2000),
+              shop("r3", "2026-12-01", "Maple Rent", 2000)], accounts=BANK)
+    add_bill(db, "Maple Rent", 2000, due_day=1)
+
+    def on(*day):
+        c, b = coverage(db, SEMI, date(*day)), bill_status(db, date(*day))[0]
+        return c["left"], b["next_due"], b["late"], b["stale"]
+    january, february = date(2027, 1, 1), date(2027, 2, 1)
+    assert on(2026, 12, 31) == on(2027, 1, 1) == (3000, january, False, False)
+    assert on(2027, 1, 2) == on(2027, 1, 8) == (3000, january, True, False)
+    assert on(2027, 1, 9) == (5000, february, False, False)   # a week late: back to the next one
+    assert on(2027, 1, 12) == (5000, february, False, True)   # and then it has probably ended
+    assert on(2027, 2, 2) == (5000, date(2027, 3, 1), False, True)  # an ended bill isn't late every month
+    seed(db, [shop("r4", "2027-01-04", "Maple Rent", 2000, 1)])  # pending is enough
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET available_balance=3000")
+    assert on(2027, 1, 4) == on(2027, 1, 8) == (3000, february, False, False)
+    assert on(2027, 2, 3) == (1000, february, True, False)    # the next one can be late too
+
+
+def test_a_bill_that_came_is_not_late(tmp_path):
+    """Early, at a new price, or set to the bill by hand: charged, so it isn't counted again."""
+    for n, (day, amount) in enumerate((("2026-12-28", 80), ("2027-01-02", 100), ("2027-01-02", 60), ("2027-01-03", 20))):
+        db = Database(tmp_path / f"{n}.db")
+        seed(db, [shop("a", "2026-11-01", "City Phone", 80), shop("b", "2026-12-01", "City Phone", 80),
+                  shop("c", day, "City Phone", amount)], accounts=BANK)
+        add_bill(db, "City Phone", 80, due_day=1)
+        by_hand = amount == 20
+        found = bill_status(db, date(2027, 1, 4))[0]
+        assert (found["next_due"], found["late"]) == ((date(2027, 1, 1), True) if by_hand else (date(2027, 2, 1), False)), amount
+        if by_hand:  # another purchase there, until you say it was the bill
+            with db.connect() as conn:
+                conn.execute("UPDATE transactions SET bill_id=1 WHERE id='c'")
+            assert not bill_status(db, date(2027, 1, 4))[0]["late"]
+
+
+def test_which_bills_can_be_late(tmp_path):
+    db = Database(tmp_path / "f.db")
+    days = {"Plain": ["2026-11-01", "2026-12-01"], "Paid twice": ["2026-12-01", "2026-12-03"], "Off": ["2026-12-01"],
+            "Archived": ["2026-12-01"], "Ended": ["2026-09-01", "2026-10-01"], "Once a year": ["2026-01-01"],
+            "Two weeks": ["2026-12-18"], "Window": ["2025-12-20"], "New": []}
+    rows = [shop(f"{name}{n}", day, name, 50) for name, at in days.items() for n, day in enumerate(at)]
+    rows += [shop("u1", "2026-11-01", "Usage", 40), shop("u2", "2026-12-01", "Usage", 60)]
+    seed(db, rows, accounts=BANK)
+    for name in ("Plain", "Paid twice", "Ended", "New"):
+        add_bill(db, name, 50, due_day=1)
+    add_bill(db, "Off", 50, due_day=1, active=0)
+    add_bill(db, "Archived", 50, due_day=1, archived_on="2026-12-15")
+    add_bill(db, "Once a year", 50, "yearly", due_day=1)
+    add_bill(db, "Two weeks", 50, "biweekly")
+    add_bill(db, "Window", 50, "yearly", window_months=2, next_due_override="2027-01-01")
+    add_bill(db, "Usage", 1, due_day=1, varies=1)
+    add_bill(db, "Picked", 50, next_due_override="2027-01-01")
+
+    def late(*day):
+        c = coverage(db, SEMI, date(*day))
+        counted = {b["name"]: b["amount"] for b in c["due"]}
+        names = {b["name"] for b in bill_status(db, date(*day)) if b["late"]}
+        assert names <= set(counted) and all(b["next_due"] < date(*day) for b in c["due"] if b["late"])
+        return names, counted
+    names, counted = late(2027, 1, 4)
+    assert names == {"Plain", "Paid twice", "Once a year", "Two weeks", "Window", "Usage", "Picked"}
+    assert set(counted) == names and counted["Usage"] == 50  # a varying one at its average; nothing off, over or archived
+    assert late(2027, 1, 9)[0] == {"Window"}       # paid any time up to a month past its date, as before
+    assert "Picked" not in late(2027, 2, 3)[0]     # never charged: only the date you picked is waited for
+
+
+def test_late_bill_in_the_answers(tmp_path, monkeypatch):
+    """The label sits in lines the app already shows, and the totals count the bill."""
+    due = main_today() - timedelta(days=2)
+    db, app = client_with(tmp_path, monkeypatch, [], BANK)
+    add_bill(db, "Maple Rent", 2000, next_due_override=due.isoformat(), account_id="chk")
+    label = f"Expected {due:%b} {due.day}, not here yet"
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        d = c.get("/api/bills").json()
+        assert d["coverage"]["left"] == "$3,000.00" and d["due"]["summary"] == "1 bill · $2,000.00"
+        row, bill = d["due"]["items"][0], d["bills"][0]
+        assert (row["month"], row["day"], row["amount"], row["late"]) == (f"{due:%b}", due.day, "$2,000.00", True)
+        assert row["subtitle"] == f"{label} · Checking"
+        assert bill["next"] == due.isoformat() and bill["warn"] == label and not bill["inactive"]
+        assert label in bill["subtitle"] and bill["line"] == f"{label} · Checking" and d["scheduled"]["ids"] == [bill["id"]]
+        i = c.get("/api/inbox").json()
+        assert i["summary"]["amount"] == "$3,000.00" and i["summary"]["bills_due"] == "$2,000.00"
+        assert i["scheduled"]["next"].startswith("Next ") and i["scheduled"]["late"] == label
 
 
 def test_automatic_credits_say_when_they_run_next(tmp_path, monkeypatch):

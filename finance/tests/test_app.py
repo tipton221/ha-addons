@@ -1312,6 +1312,105 @@ def test_investment_returns_leave_out_money_put_in(tmp_path, monkeypatch):
     assert r["value"] == 18600.0 and r["totals"]["ytd"]["value"] == 18600.0
 
 
+def insights_clock(monkeypatch, year, month, day):
+    """The server's date, for what /api/insights shows on a given day."""
+    import app.main as main_mod
+    from datetime import datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(year, month, day, 12, tzinfo=tz)
+    monkeypatch.setattr(main_mod, "datetime", Clock)
+
+
+def new_year_accounts(tmp_path, monkeypatch):
+    """A plan entered by hand, last on December 12, 2026, and a connected account with a balance every
+    few days across the new year."""
+    db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 5700.0, None)])
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET subtype='roth' WHERE account_id='roth'")
+        conn.execute("INSERT INTO accounts (account_id, source, name, type, subtype) VALUES "
+                     "('manual:plan', 'manual', 'Test Plan', 'asset', 'retirement')")
+        for day, bal in (("2025-12-05", 10000), ("2026-07-01", 12000), ("2026-12-12", 13000)):
+            conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES ('manual:plan', ?, ?)", (day, bal))
+        for day, bal in (("2026-09-30", 5000), ("2026-12-29", 5580), ("2026-12-31", 5600), ("2027-01-02", 5620),
+                         ("2027-01-08", 5700)):
+            conn.execute("INSERT INTO balance_history (account_id, day, current_balance) VALUES ('roth', ?, ?)", (day, bal))
+    return db, app
+
+
+def test_year_to_date_at_the_new_year(tmp_path, monkeypatch):
+    """In January an account entered by hand has one balance for the year at first: its gain isn't known
+    and it stays out of the total. The chart starts at December 31, the balance the year is measured from."""
+    from app.investments import returns
+    db, _ = new_year_accounts(tmp_path, monkeypatch)
+
+    def ytd(day):
+        r = returns(db, day)
+        start = r["starts"]["ytd"]
+        return ({a["id"]: a["periods"]["ytd"] for a in r["accounts"]}, r["totals"]["ytd"],
+                [(p["d"], p["v"]) for p in r["chart"] if p["d"] >= start])
+
+    accts, total, chart = ytd(D(2026, 12, 31))
+    assert accts["manual:plan"]["gain"] == 3000.0 and accts["roth"]["since"] == "2026-09-30"
+    assert total["gain"] == 3600.0 and not total["partial"]
+    assert chart[0] == ("2025-12-31", 10000.0) and chart[-1] == ("2026-12-31", 18600.0)
+
+    for day, balance in ((D(2027, 1, 1), 5600.0), (D(2027, 1, 2), 5620.0), (D(2027, 1, 8), 5700.0)):
+        accts, total, chart = ytd(day)
+        plan = accts["manual:plan"]
+        assert plan["gain"] is None and plan["pct"] is None and plan["needs"] == day.isoformat()
+        assert accts["roth"]["gain"] == round(balance - 5600, 2) and accts["roth"]["since"] is None
+        assert total == {"gain": round(balance - 5600, 2), "pct": round(100 * (balance - 5600) / 5600, 2),
+                         "value": balance, "partial": True}
+        assert chart[0] == ("2026-12-31", 18600.0) and chart[-1] == (day.isoformat(), 13000 + balance)
+        assert len(chart) > 1
+
+    # A balance entered in the new year is the second one, so the year can be measured again.
+    with db.connect() as conn:
+        conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES ('manual:plan', '2027-01-08', 13250)")
+    accts, total, _ = ytd(D(2027, 1, 8))
+    assert accts["manual:plan"]["gain"] == 250.0 and total["gain"] == 350.0 and not total["partial"]
+
+
+def test_new_year_investments_json(tmp_path, monkeypatch):
+    insights_clock(monkeypatch, 2027, 1, 2)
+    db, app = new_year_accounts(tmp_path, monkeypatch)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        inv = c.get("/api/insights").json()["investments"]
+        plan = next(a for a in inv["accounts"] if a["id"] == "manual:plan")
+        line = next(p for p in plan["periods"] if p["period"] == "ytd")
+        assert line["gain"] is None and line["note"] == "Needs a new balance"
+        assert next(t for t in plan["table"] if t["period"] == "YTD")["needs"] == "Needs a new balance"
+        total = next(t for t in inv["totals"] if t["period"] == "ytd")
+        assert total["line"] == "+$20.00 · +0.36%" and total["partial"]
+        # Only accounts entered by hand, none with a balance this year: no total instead of a made-up 0%.
+        with db.connect() as conn:
+            conn.execute("UPDATE accounts SET track_returns=0 WHERE account_id='roth'")
+        inv = c.get("/api/insights").json()["investments"]
+        assert [t["period"] for t in inv["totals"]] == ["6m", "1y", "all"] and inv["value"] == "$13,000.00"
+
+
+def test_one_balance_entered_by_hand_has_no_gain_yet(tmp_path, monkeypatch):
+    from app.investments import returns
+    db, app = client_with(tmp_path, monkeypatch, [], [])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        insights_clock(monkeypatch, 2026, 11, 20)
+        new = c.post("/api/manual-accounts", json={"name": "Test Plan", "kind": "retirement", "balance": "1,000",
+                                                   "day": "2026-11-20"}, headers=H).json()["id"]
+        acct = c.get("/api/insights").json()["investments"]["accounts"][0]
+        assert acct["note"] is None and {p["note"] for p in acct["periods"]} == {"Needs a new balance"}
+        r = returns(db, D(2026, 12, 20))
+        assert r["totals"] == {} and all(p["gain"] is None for p in r["accounts"][0]["periods"].values())
+        with db.connect() as conn:
+            conn.execute("INSERT INTO manual_balances (account_id, day, balance) VALUES (?, '2026-12-20', 1100)", (new,))
+        r = returns(db, D(2026, 12, 20))
+        assert r["totals"]["ytd"]["gain"] == 100.0 and r["accounts"][0]["periods"]["ytd"]["since"] == "2026-11-20"
+
+
 def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
     from app.investments import limits
     db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 0.0, None)])
@@ -2285,6 +2384,53 @@ def test_posted_charge_matched_without_a_link_keeps_edits(tmp_path):
         t3 = dict(conn.execute("SELECT * FROM transactions WHERE id='t3'").fetchone())
         gone = [r["id"] for r in conn.execute("SELECT id FROM pending_gone")]
     assert t3["name_override"] == "Coffee" and t3["posted_at"] and t3["pending_amount"] is None and "p3" not in gone
+
+
+def test_posted_charge_without_a_link_needs_the_shop_or_the_exact_amount(tmp_path):
+    """Without a link, a pending charge goes to a posted one from the same shop (a tip may have been
+    added) or for exactly the same amount, the surest pairs first. With neither, its name, note and
+    check mark go to nobody, and the new purchase waits for review."""
+    db = Database(tmp_path / "f.db")
+    seed_item(db)
+    recent = (D.today() - timedelta(days=2)).isoformat()
+
+    def shop(tid, name, amount, pending=False):
+        return dict(txn(tid, amount, pending=pending), date=recent, name=name.upper(), merchant_name=name)
+
+    def posts(pending, posted):
+        """These charges are pending with a note each and checked off; then they go and these post.
+        Returns {posted id: the note it has}."""
+        plaid = FakePlaid([page(added=[shop(tid, name, amount, True) for tid, name, amount in pending], cursor="c1")])
+        asyncio.run(sync_all(db, plaid))
+        with db.connect() as conn:
+            conn.executemany("UPDATE transactions SET note=?, name_override=?, reviewed=1 WHERE id=?",
+                             [(f"note {tid}", f"name {tid}", tid) for tid, _, _ in pending])
+        plaid.pages = [page(added=[shop(*p) for p in posted], removed=[p[0] for p in pending], cursor="c2")]
+        asyncio.run(sync_all(db, plaid))
+        with db.connect() as conn:
+            rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM transactions")}
+        for tid, _, _ in posted:  # the name and the check mark go with the note, or not at all
+            t = rows[tid]
+            assert (t["name_override"], t["reviewed"]) == ((t["note"].replace("note", "name"), 1) if t["note"] else (None, 0))
+        return {tid: rows[tid]["note"] for tid, _, _ in posted}
+
+    # A dinner posts with its tip next to groceries whose amount is closer to the pending dinner's.
+    assert posts([("p1", "Pine Bistro", 50.0), ("p2", "Green Grocers", 52.3)],
+                 [("t1", "Pine Bistro", 60.0), ("t2", "Green Grocers", 52.3)]) == {"t1": "note p1", "t2": "note p2"}
+    # A charge is cancelled, and another shop's purchase for a little more comes in.
+    assert posts([("p3", "Ticket Booth", 60.0)], [("t3", "Hardware Barn", 71.4)]) == {"t3": None}
+    # The bank names the shop differently once it posts: the same amount is enough.
+    assert posts([("p4", "Corner Cafe", 18.25)], [("t4", "Example Holdings 4411", 18.25)]) == {"t4": "note p4"}
+    # Two rides, one with a tip: the one that didn't change keeps its own.
+    assert posts([("p5", "City Rides", 20.0), ("p6", "City Rides", 21.0)],
+                 [("t5", "City Rides", 24.0), ("t6", "City Rides", 21.0)]) == {"t5": "note p5", "t6": "note p6"}
+    # A cancelled charge's amount doesn't take the charge that another one's shop name fits.
+    assert posts([("p7", "Book Barn", 30.0), ("p8", "Lake Diner", 25.0)],
+                 [("t8", "Lake Diner", 30.0)]) == {"t8": "note p8"}
+    # A name too short to have a longer word still counts as the same shop.
+    assert posts([("p9", "JJ's", 40.0)], [("t9", "JJ's", 48.0)]) == {"t9": "note p9"}
+    with db.connect() as conn:
+        assert {r["id"] for r in conn.execute("SELECT id FROM pending_gone")} == {"p3", "p7"}
 
 
 def test_just_posted_list_and_dismiss(tmp_path, monkeypatch):

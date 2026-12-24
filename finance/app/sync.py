@@ -161,35 +161,41 @@ def posted_candidates(conn, pending_id: str, limit: int = 8) -> list[dict]:
 
 
 def _words(t) -> set[str]:
-    return {w for w in normalize(t["merchant"] or t["name"] or "").split() if len(w) > 2}
+    words = normalize(t["merchant"] or t["name"] or "").split()
+    return {w for w in words if len(w) > 2} or set(words)
 
 
 def match_gone(conn) -> int:
     """Some banks don't tell Plaid which posted charge replaced a pending one, so it's removed with
     no link and what was done to it would be lost. Match each such pending charge to a posted one
-    on the same account: the same amount (or more, up to a tip), dated from a few days before to two
-    weeks after, not already matched; the closest amount, then a shared word in the name, then the
-    nearest date wins. Returns how many were matched."""
+    on the same account, dated from a few days before to two weeks after and not already matched:
+    a shop name that shares a word, for the same amount or more (up to a tip), or any name for
+    exactly the same amount. The surest pairs go first: a shared word, then the closest amount, then
+    the nearest date. With no such charge, what was done to the pending one stays with nobody.
+    Returns how many were matched."""
     conn.execute(f"DELETE FROM pending_gone WHERE gone_at < datetime('now', '-{KEEP_GONE_DAYS} days')")
-    matched = 0
+    pairs = []
     for g in conn.execute("SELECT * FROM pending_gone ORDER BY date").fetchall():
         d = date.fromisoformat(g["date"])
         lo, hi = sorted((g["amount"], g["amount"] * (1 + RECHECK_CHANGE)))
-        candidates = conn.execute(
-            "SELECT id, name, merchant, amount, date FROM transactions WHERE source='plaid' AND pending=0 "
-            "AND account_id=? AND pending_id IS NULL AND posted_at IS NULL AND date BETWEEN ? AND ? "
-            "AND amount BETWEEN ? AND ?",
-            (g["account_id"], (d - timedelta(days=MATCH_DAYS_BEFORE)).isoformat(),
-             (d + timedelta(days=MATCH_DAYS_AFTER)).isoformat(), lo - 0.005, hi + 0.005)).fetchall()
-        if not candidates:
-            continue
         words = _words(g)
-        best = min(candidates, key=lambda c: (round(abs(c["amount"] - g["amount"]), 2), not (words & _words(c)),
-                                              abs((date.fromisoformat(c["date"]) - d).days)))
-        _carry(conn, g, best["id"], best["amount"], g["id"])
+        for c in conn.execute(
+                "SELECT id, name, merchant, amount, date FROM transactions WHERE source='plaid' AND pending=0 "
+                "AND account_id=? AND pending_id IS NULL AND posted_at IS NULL AND date BETWEEN ? AND ? "
+                "AND amount BETWEEN ? AND ?",
+                (g["account_id"], (d - timedelta(days=MATCH_DAYS_BEFORE)).isoformat(),
+                 (d + timedelta(days=MATCH_DAYS_AFTER)).isoformat(), lo - 0.005, hi + 0.005)):
+            shared, apart = bool(words & _words(c)), round(abs(c["amount"] - g["amount"]), 2)
+            if shared or not apart:
+                pairs.append(((not shared, apart, abs((date.fromisoformat(c["date"]) - d).days)), g, c))
+    matched: set[str] = set()
+    for _, g, c in sorted(pairs, key=lambda p: p[0]):
+        if g["id"] in matched or c["id"] in matched:
+            continue
+        _carry(conn, g, c["id"], c["amount"], g["id"])
         conn.execute("DELETE FROM pending_gone WHERE id=?", (g["id"],))
-        matched += 1
-    return matched
+        matched |= {g["id"], c["id"]}
+    return len(matched) // 2
 
 
 async def sync_item(db: Database, plaid: Plaid, item: dict) -> dict:

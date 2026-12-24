@@ -174,7 +174,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         for b in bill_status(db, now):
             if b["kind"] == "income" or not b["active"] or b["stale"] or b["archived_on"]:
                 continue
-            if step_months(b["cadence"]) > 1 and 0 <= (b["next_due"] - now).days <= 45:
+            if step_months(b["cadence"]) > 1 and (b["late"] or 0 <= (b["next_due"] - now).days <= 45):
                 out.append(f"{b['name']}, a bill that isn't monthly, ${b['amount']:,.0f} due {b['next_due']:%B} {b['next_due'].day}")
             if b.get("price_change"):
                 out.append(f"{b['name']} went from ${b['price_change']['from']:,.0f} to ${b['price_change']['to']:,.0f}")
@@ -638,6 +638,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             return "Payday"
         return "Expected today" if cov["payday"] == cov["today"] else f"Expected {shortdate(cov['payday'].isoformat())}"
 
+    def late_text(b: dict) -> str | None:
+        """For a bill whose date went by without its charge: it still counts, for about a week."""
+        return f"Expected {b['next_due']:%b} {b['next_due'].day}, not here yet" if b["late"] else None
+
     def account_filter(value: str | None) -> str | None:
         """The one account the list is narrowed to (from the request), or None for all accounts.
         Filters live in the page, not the database, so a reload starts from All accounts."""
@@ -791,6 +795,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 # "Next <date> · <amount> · <name>"; the iPhone app puts the name on its own line.
                 "count": len(up), "next": (f"Next {shortdate(up[-1]['next_due'].isoformat())} · "
                                            f"{'≈ ' if up[-1].get('varies') else ''}{money(up[-1]['amount'])} · {up[-1]['name']}"),
+                "late": late_text(up[-1]),  # when that date went by without the charge
                 "out": f"-{money(c['upcoming_out'])}", "in": f"+{money(c['upcoming_in'])}" if c["upcoming_in"] else None,
             } if up else None,
             "accounts": [{"id": a["account_id"], "name": a["pill"], "label": a["label"], "visibility": a["visibility"],
@@ -1468,8 +1473,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """One bill or income, with the line the page shows under its name and the form's values."""
         income = b["kind"] == "income"
         cadence = cadence_text(b["cadence"])
-        parts = [cadence]
-        if not b["archived_on"]:
+        parts, late = [cadence], late_text(b)
+        if late:
+            parts.append(late)
+        elif not b["archived_on"]:
             if b.get("window_opens"):
                 parts.append(f"due by {shortdate(b['next_due'].isoformat())} (pay from {shortdate(b['window_opens'].isoformat())})")
             elif b.get("next_due"):
@@ -1483,14 +1490,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         note = None
         if b["archived_on"]:
             note = f"Archived {shortdate(b['archived_on'])}"
-        warn = None
+        warn = late
         if not b["archived_on"] and b.get("stale"):
             warn = f"None since {shortdate(b['last_date'])}. " + ("Archive it if it ended." if income else "Not counted; archive it if it ended.")
         account = labels.get(b.get("account_id") or "")
         choice, every = cadence_parts(b["cadence"])
         # For the app's lists: when it is next and what pays it, on one short line.
         due = b.get("next_due") if not b["archived_on"] else None
-        short = [f"{'By' if b.get('window_opens') else 'Next'} {shortdate(due.isoformat())}"] if due else []
+        short = [late or f"{'By' if b.get('window_opens') else 'Next'} {shortdate(due.isoformat())}"] if due else []
         if not due and b["archived_on"]:
             short.append(f"Archived {shortdate(b['archived_on'])}")
         if b["cadence"] not in ("monthly", "biweekly"):
@@ -1574,8 +1581,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                        "schedule": {"kind": sched.get("kind") or "semimonthly", "days": days,
                                     "start": sched.get("start"), "anchor": sched.get("anchor")}}
         def due_line(b):
-            parts = [cadence_text(b["cadence"])]
-            if b.get("window_opens"):
+            parts = [late_text(b) or cadence_text(b["cadence"])]
+            if b.get("window_opens") and not b["late"]:
                 parts.append(f"due by {shortdate(b['next_due'].isoformat())}")
             if b.get("varies"):
                 parts.append(f"average of the last {b['samples']}" if b.get("samples") else "no charges found yet")
@@ -1620,7 +1627,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "due": {"summary": f"{len(cov['due'])} bill{'' if len(cov['due']) == 1 else 's'} · {money(cov['due_total'])}",
                     "items": [{"id": b["id"], "name": b["name"], "color": hex_color(b.get("color"), "purple"),
                                "month": b["next_due"].strftime("%b"), "day": b["next_due"].day,
-                               "subtitle": due_line(b),
+                               "subtitle": due_line(b), "late": b["late"],
                                "amount": f"{'≈ ' if b.get('varies') else ''}{money(b['amount'])}"} for b in cov["due"]]}
                    if cov["due"] else None,
             "paydays": paydays,
@@ -2113,20 +2120,20 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     continue
                 if p["gain"] is None:
                     gain = None
-                    note = f"Needs a balance near {shortdate(p['needs'])}"
+                    note = "Needs a new balance" if p["needs"] == today_s else f"Needs a balance near {shortdate(p['needs'])}"
                     table.append({"period": labels[k], "needs": note})
                 else:
                     gain = signed_money(p["gain"]) + (f" · {pct_text(p['pct'])}" if p["pct"] is not None else "")
                     note = f"{money(p['put_in'])} put in" if p["put_in"] else "Nothing put in"
                     table.append({"period": labels[k], "put_in": money(p["put_in"]), "gain": signed_money(p["gain"]),
-                                  "up": p["gain"] >= 0, "pct": pct_text(p["pct"]) if p["pct"] is not None else "—"})
+                                  "up": p["gain"] >= 0, "pct": pct_text(p["pct"]) if p["pct"] is not None else None})
                 if p.get("since"):
                     note += f" · since {shortdate(p['since'])}"
                 lines.append({"period": k, "gain": None if new else gain, "up": (p["gain"] or 0) >= 0, "note": note})
             hint = f"History starts {shortdate(a['first'])}."
             if a["id"] in balances:
                 hint += (" Gains use the balances you entered. A period needs one from within about a month "
-                         "before it starts.")
+                         "before it starts, and one after.")
             holdings = []
             for h in a["holdings"]:
                 cash = h.get("kind") == "cash" or (h.get("ticker") or "").startswith("CUR:")
@@ -2151,7 +2158,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                  "counts": ("Counts as put in" if t["amount"] < 0 else "Counts as taken out")
                                            if t.get("counted") else None})
             accounts.append({"id": a["id"], "name": a["name"], "value": money(a["value"]),
-                             "note": "History starts today; gains show from tomorrow" if new else None,
+                             "note": "History starts today; gains show from tomorrow"
+                                     if new and a["id"] not in balances else None,
                              "periods": lines, "table": table, "hint": hint, "holdings": holdings, "activity": activity})
         return {"value": money(inv["value"]), "periods": periods, "totals": totals,
                 "chart": inv["chart"], "starts": [{"period": k, "day": v} for k, v in inv["starts"].items()],

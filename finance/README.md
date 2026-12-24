@@ -42,6 +42,13 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.75:
+
+- A bill whose charge hasn't come stays due for a week after its date, counted in what's left until payday and marked "Expected Jan 1, not here yet" (`late` in `/api/bills` and `/api/inbox`). Before, it moved to its next date the day after.
+- A pending charge the bank removed is matched to a posted one only when the two share a word of the name, or the amount is exactly the same.
+- Investments: an account entered by hand needs two balances before a period shows a gain, and the chart has a point on the day each period starts, so year to date starts at December 31.
+- Standalone server: `restore.sh` checks a copy of the backup and renames it into place, so the app always has one whole database, and it can be cut off and run again.
+
 Version 2.2.70:
 
 - Month reviews leave a large purchase made in only one earlier month out of what's usual, so one expensive month doesn't make the next six look low.

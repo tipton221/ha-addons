@@ -26,7 +26,7 @@ A systemd timer (`finance-update.timer`) runs `update.sh` every minute (a quick 
 1. In the running app, open Accounts › Full backup and download the file. It holds the bank connections: keep it private and delete it afterward.
 2. Stop the old copy (for the add-on: stop it and turn off "Start on boot"), so only one copy syncs and sends notifications.
 3. Copy the file to the server, for example `scp finance-backup-YYYY-MM-DD.db root@SERVER:/root/`.
-4. On the server: `/opt/finance-server/restore.sh /root/finance-backup-YYYY-MM-DD.db`. It checks the file, keeps the current database next to it (`finance.db.before-restore-<time>`), swaps the backup in, restarts, and prints the status.
+4. On the server: `/opt/finance-server/restore.sh /root/finance-backup-YYYY-MM-DD.db`. It waits for an update that is running, checks a copy of the file, stops the app, keeps the current database next to it (`finance.db.before-restore-<time>`), puts the copy in its place, starts the app, and prints the status. The app always has one whole database, the previous one or the restored one. If this is cut off, run it again.
 5. Run `bash setup.sh` again to set the web address and the Plaid keys, keeping the rest.
 6. Point the web address at this server's tunnel. Passkeys belong to the web address, so they keep working when the address stays the same.
 

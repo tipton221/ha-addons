@@ -244,15 +244,19 @@ def returns(db: Database, today: date) -> dict:
         t_v0 = t_v1 = 0.0
         t_cash: list[tuple[str, float]] = []
         partial = False
+        measured = 0
         for a, a_out in rows:
             s = start.isoformat()
             entries = a.get("entries")
             if entries:
                 before = [d for d in entries if d <= s]
                 after = [d for d in entries if s < d <= end_s]
-                if before and after and (start - date.fromisoformat(before[-1])).days > GAP_DAYS:
-                    # The nearest balance is long before the period starts: its gain can't be known.
-                    a_out["periods"][key] = {"gain": None, "pct": None, "since": None, "put_in": None, "needs": s}
+                far = bool(before) and (start - date.fromisoformat(before[-1])).days > GAP_DAYS
+                if far or len(before[-1:] + after) < 2:
+                    # The nearest balance is long before the period starts, or there is only one to go
+                    # by (none entered yet this year, in January): its gain can't be known.
+                    a_out["periods"][key] = {"gain": None, "pct": None, "since": None, "put_in": None,
+                                             "needs": s if far else end_s}
                     partial = True
                     continue
             v0 = a["value"](s)[0]
@@ -270,23 +274,22 @@ def returns(db: Database, today: date) -> dict:
             gain, pct = dietz(v0, v1, in_period, date.fromisoformat(since) - timedelta(days=1) if since else start, today)
             a_out["periods"][key] = {"gain": gain, "pct": pct, "since": since,
                                      "put_in": round(sum(f for d, f in in_period if d != since), 2)}
+            measured += 1
             t_v0 += v0
             t_v1 += v1
             t_cash += in_period
-        gain, pct = dietz(t_v0, t_v1, t_cash, start, today)
-        totals[key] = {"gain": gain, "pct": pct, "value": round(t_v1, 2), "partial": partial}
-    # Total balance week by week (and today), for the chart.
+        if measured:   # no total when no account's gain is known
+            gain, pct = dietz(t_v0, t_v1, t_cash, start, today)
+            totals[key] = {"gain": gain, "pct": pct, "value": round(t_v1, 2), "partial": partial}
+    # Total balance week by week, on the day each period starts, and today, for the chart.
     chart = []
     if first_any:
-        d = first_any
-        while True:
-            day = min(d, today)
+        days = {first_any + timedelta(days=n) for n in range(0, (today - first_any).days, 7)} | {today}
+        days |= {d for d in (period_start(key, today) for key, _ in PERIODS) if d and d >= first_any}
+        for day in sorted(days):
             vals = [a["balance_at"](day.isoformat())[0] for a, _ in rows]
             if any(v is not None for v in vals):
                 chart.append({"d": day.isoformat(), "v": round(sum(v for v in vals if v is not None), 2)})
-            if day >= today:
-                break
-            d += timedelta(days=7)
     starts = {key: (period_start(key, today).isoformat() if key != "all" else "") for key, _ in PERIODS}
     return {"accounts": [r for _, r in rows], "totals": totals, "periods": PERIODS, "chart": chart, "starts": starts,
             "value": round(sum(r["value"] for _, r in rows), 2)}
