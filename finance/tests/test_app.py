@@ -2287,6 +2287,53 @@ def test_posted_charge_matched_without_a_link_keeps_edits(tmp_path):
     assert t3["name_override"] == "Coffee" and t3["posted_at"] and t3["pending_amount"] is None and "p3" not in gone
 
 
+def test_posted_charge_without_a_link_needs_the_shop_or_the_exact_amount(tmp_path):
+    """Without a link, a pending charge goes to a posted one from the same shop (a tip may have been
+    added) or for exactly the same amount, the surest pairs first. With neither, its name, note and
+    check mark go to nobody, and the new purchase waits for review."""
+    db = Database(tmp_path / "f.db")
+    seed_item(db)
+    recent = (D.today() - timedelta(days=2)).isoformat()
+
+    def shop(tid, name, amount, pending=False):
+        return dict(txn(tid, amount, pending=pending), date=recent, name=name.upper(), merchant_name=name)
+
+    def posts(pending, posted):
+        """These charges are pending with a note each and checked off; then they go and these post.
+        Returns {posted id: the note it has}."""
+        plaid = FakePlaid([page(added=[shop(tid, name, amount, True) for tid, name, amount in pending], cursor="c1")])
+        asyncio.run(sync_all(db, plaid))
+        with db.connect() as conn:
+            conn.executemany("UPDATE transactions SET note=?, name_override=?, reviewed=1 WHERE id=?",
+                             [(f"note {tid}", f"name {tid}", tid) for tid, _, _ in pending])
+        plaid.pages = [page(added=[shop(*p) for p in posted], removed=[p[0] for p in pending], cursor="c2")]
+        asyncio.run(sync_all(db, plaid))
+        with db.connect() as conn:
+            rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM transactions")}
+        for tid, _, _ in posted:  # the name and the check mark go with the note, or not at all
+            t = rows[tid]
+            assert (t["name_override"], t["reviewed"]) == ((t["note"].replace("note", "name"), 1) if t["note"] else (None, 0))
+        return {tid: rows[tid]["note"] for tid, _, _ in posted}
+
+    # A dinner posts with its tip next to groceries whose amount is closer to the pending dinner's.
+    assert posts([("p1", "Pine Bistro", 50.0), ("p2", "Green Grocers", 52.3)],
+                 [("t1", "Pine Bistro", 60.0), ("t2", "Green Grocers", 52.3)]) == {"t1": "note p1", "t2": "note p2"}
+    # A charge is cancelled, and another shop's purchase for a little more comes in.
+    assert posts([("p3", "Ticket Booth", 60.0)], [("t3", "Hardware Barn", 71.4)]) == {"t3": None}
+    # The bank names the shop differently once it posts: the same amount is enough.
+    assert posts([("p4", "Corner Cafe", 18.25)], [("t4", "Example Holdings 4411", 18.25)]) == {"t4": "note p4"}
+    # Two rides, one with a tip: the one that didn't change keeps its own.
+    assert posts([("p5", "City Rides", 20.0), ("p6", "City Rides", 21.0)],
+                 [("t5", "City Rides", 24.0), ("t6", "City Rides", 21.0)]) == {"t5": "note p5", "t6": "note p6"}
+    # A cancelled charge's amount doesn't take the charge that another one's shop name fits.
+    assert posts([("p7", "Book Barn", 30.0), ("p8", "Lake Diner", 25.0)],
+                 [("t8", "Lake Diner", 30.0)]) == {"t8": "note p8"}
+    # A name too short to have a longer word still counts as the same shop.
+    assert posts([("p9", "JJ's", 40.0)], [("t9", "JJ's", 48.0)]) == {"t9": "note p9"}
+    with db.connect() as conn:
+        assert {r["id"] for r in conn.execute("SELECT id FROM pending_gone")} == {"p3", "p7"}
+
+
 def test_just_posted_list_and_dismiss(tmp_path, monkeypatch):
     rows = [("t1", "card", "2026-11-10", "CORNER BAKERY", "Corner Bakery", 14.8, 0, "FOOD_AND_DRINK", "X", 1),
             ("t2", "card", "2026-11-10", "FUEL STOP", "Fuel Stop", 40.0, 0, "TRANSPORTATION", "X", 1)]
