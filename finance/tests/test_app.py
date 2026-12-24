@@ -1109,6 +1109,19 @@ def test_monthly_cash_flow_buckets(tmp_path, monkeypatch):
     assert flow[-1]["spending"] == 0 and flow[-1]["saving"] == 780.0
 
 
+def test_the_share_of_income_kept_stops_at_twice_the_income(tmp_path, monkeypatch):
+    """A month between jobs read "-600% of income"."""
+    from datetime import date
+    from app.insights import monthly
+    from app.ledger import list_transactions, resolve
+    rows = [(f"{kind}{m}", "chk", f"2026-{m}-05", kind.upper(), kind, amount, 0, cat, "X", 1)
+            for m, earned, spent in (("07", 1000, 900), ("08", 1000, 1050), ("09", 700, 1400), ("10", 700, 4900), ("11", 0, 500))
+            for kind, amount, cat in (("Pay", -earned, "INCOME"), ("Shop", spent, "GENERAL_MERCHANDISE")) if amount]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("chk", "Checking", "depository", 0, 0)])
+    flow = monthly(db, resolve(db, list_transactions(db, limit=0)), date(2026, 11, 30))["months"]
+    assert [m["rate"] for m in flow] == [10, -5, -100, None, None]
+
+
 def test_recurring_income_counts_in_a_transfer_category(tmp_path, monkeypatch):
     """Money a friend sends each month comes in as a transfer. Tagged as recurring income, it's income;
     money moved between two accounts here still isn't."""
@@ -1152,6 +1165,46 @@ def test_manual_accounts_and_balances_api(tmp_path, monkeypatch):
         assert c.post("/api/manual-accounts/delete", json={"id": aid}, headers=H).status_code == 200
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM manual_balances").fetchone()[0] == 0
+
+
+def test_correcting_a_balance_keeps_the_money_put_in(tmp_path, monkeypatch):
+    db, app = client_with(tmp_path, monkeypatch, [], [])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        aid = c.post("/api/manual-accounts", json={"name": "Test Plan", "kind": "retirement", "balance": "30000",
+                                                   "day": "2026-10-01"}, headers=H).json()["id"]
+
+        def save(**body):
+            assert c.post("/api/balances", json={"account_id": aid, "day": "2026-11-01", **body}, headers=H).status_code == 200
+            a = c.get("/api/insights").json()["networth"]["accounts"][0]
+            return a["history"][0]["balance"], a["history"][0]["flow"]
+        assert save(balance="33,000", flow="2,000") == ("$33,000.00", "$2,000.00 in")
+        assert save(balance="33,100", flow="") == ("$33,100.00", "$2,000.00 in")   # a typo in the balance only
+        assert save(balance="33,100", flow="1,500") == ("$33,100.00", "$1,500.00 in")
+        assert save(balance="33,100", flow="0.00") == ("$33,100.00", None)
+        assert save(balance="0.00") == ("$0.00", None)   # a closed plan
+
+
+def test_account_entered_by_hand_stays_listed_without_a_balance(tmp_path, monkeypatch):
+    """Removing its only balance used to take the account off every screen, so none could be entered again."""
+    db, app = client_with(tmp_path, monkeypatch, [("a", "chk", "2026-10-03", "SHOP", "Shop", 40.0, 0, "GENERAL_MERCHANDISE", "X", 1)],
+                          [("chk", "Checking", "depository", 900.0, 900.0)])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        ids = {}
+        for kind in ("retirement", "loan"):
+            ids[kind] = c.post("/api/manual-accounts", json={"name": "Test " + kind, "kind": kind, "balance": "500",
+                                                             "day": "2026-11-01"}, headers=H).json()["id"]
+            assert c.post("/api/balances/delete", json={"account_id": ids[kind], "day": "2026-11-01"}, headers=H).status_code == 200
+        nw = c.get("/api/insights").json()["networth"]
+        assert nw["now"]["net"] == 900.0
+        accts = {a["id"]: a for a in nw["accounts"]}
+        assert set(accts) == {"chk", *ids.values()}
+        for aid in ids.values():
+            assert accts[aid]["value"] == "No balance" and accts[aid]["editable"] and accts[aid]["history"] == []
+        c.post("/api/balances", json={"account_id": ids["retirement"], "balance": "700"}, headers=H)
+        nw = c.get("/api/insights").json()["networth"]
+        assert nw["now"]["net"] == 1600.0 and nw["accounts"][1]["value"] == "$700.00"
 
 
 def test_month_spending_list_and_net_worth_toggle(tmp_path, monkeypatch):
@@ -1487,6 +1540,30 @@ def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
         assert plan["amount"] == 6120.5 and plan["limit"] == 24500
         page = c.get("/insights").text
         assert "Contribution limits" in page and "Investments" in page
+
+
+def test_over_a_contribution_limit_is_flagged(tmp_path, monkeypatch):
+    db, app = client_with(tmp_path, monkeypatch, [], [("roth", "Test Roth IRA", "investment", 0.0, None)])
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET subtype='roth' WHERE account_id='roth'")
+        conn.execute("INSERT INTO investment_txns (id, account_id, date, amount, type, subtype) "
+                     "VALUES ('a', 'roth', '2026-05-10', -7500, 'cash', 'contribution')")
+    insights_clock(monkeypatch, 2026, 11, 15)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+
+        def year(plan):
+            c.post("/api/investments/plan", json={"year": 2026, "plan": "403b", "amount": plan}, headers=H)
+            y = c.get("/api/insights").json()["limits"]["years"][0]
+            return y["ira_line"], y["ira_over"], y["plans"][0]["line"], y["plans"][0]["over"]
+        assert year("24,500") == ("$7,500.00 of $7,500.00 · $0.00 left", False,
+                                  "$24,500.00 of $24,500.00 · your own contributions, all employers", False)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO investment_txns (id, account_id, date, amount, type, subtype) "
+                         "VALUES ('b', 'roth', '2026-06-10', -250, 'cash', 'contribution')")
+        assert year("24,600") == ("$7,750.00 of $7,500.00 · $250.00 over the limit", True,
+                                  "$24,600.00 of $24,500.00 · $100.00 over the limit", True)
+        assert year("")[2:] == ("Not entered · limit $24,500.00", False)
 
 
 def test_new_investment_account_says_when_its_history_starts(tmp_path, monkeypatch):

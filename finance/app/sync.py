@@ -18,6 +18,9 @@ from .plaid import Plaid, PlaidError
 log = logging.getLogger("finance.sync")
 
 INBOX_DAYS = 7
+NEW_ACCOUNT_DAYS = 3   # how long an account just added may take to bring its history
+
+HISTORY_LOADED = "HISTORICAL_UPDATE_COMPLETE"   # Plaid has sent all of a connection's history
 
 LOGIN_ERRORS = {"ITEM_LOGIN_REQUIRED", "PENDING_EXPIRATION", "PENDING_DISCONNECT"}
 
@@ -27,7 +30,7 @@ def _clean(text: str | None) -> str:
     return " ".join((text or "").replace("\ufffd", " ").split())
 
 
-def _txn_row(t: dict) -> tuple:
+def _txn_row(t: dict, reviewed: bool) -> tuple:
     pfc = t.get("personal_finance_category") or {}
     return (
         "plaid",
@@ -44,13 +47,14 @@ def _txn_row(t: dict) -> tuple:
         pfc.get("primary"),
         pfc.get("detailed"),
         json.dumps(t),
-        # History older than a week (first sync of a new connection) arrives already reviewed,
-        # so the inbox only holds recent activity.
-        1 if t["date"] < (date.today() - timedelta(days=INBOX_DAYS)).isoformat() else 0,
+        1 if reviewed else 0,
     )
 
 
-UPSERT = """
+RECHECK_CHANGE = 0.30   # an amount that grows by more than this goes back to the inbox
+
+# A pending charge can change before it posts (a pump's $1.00 hold): the first amount is remembered.
+UPSERT = f"""
 INSERT INTO transactions (source, id, account_id, date, authorized_date, name, merchant,
     amount, currency, pending, pending_id, category, category_detail, raw, reviewed)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -58,34 +62,47 @@ ON CONFLICT(source, id) DO UPDATE SET
     account_id = excluded.account_id, date = excluded.date,
     authorized_date = excluded.authorized_date, name = excluded.name,
     merchant = excluded.merchant, amount = excluded.amount, currency = excluded.currency,
-    pending = excluded.pending, pending_id = excluded.pending_id,
-    category = excluded.category, category_detail = excluded.category_detail, raw = excluded.raw
+    pending = excluded.pending, pending_id = COALESCE(excluded.pending_id, transactions.pending_id),
+    category = excluded.category, category_detail = excluded.category_detail, raw = excluded.raw,
+    pending_amount = CASE WHEN transactions.pending = 1 AND ABS(excluded.amount - transactions.amount) >= 0.005
+        THEN COALESCE(transactions.pending_amount, transactions.amount) ELSE transactions.pending_amount END,
+    reviewed = CASE WHEN transactions.pending = 1 AND transactions.amount > 0
+        AND excluded.amount - transactions.amount > {RECHECK_CHANGE} * transactions.amount
+        THEN 0 ELSE transactions.reviewed END
 """
 
 
-RECHECK_CHANGE = 0.30   # a posted charge this much above its pending amount goes back to the inbox
-CARRIED = "reviewed, note, category_id, name_override, bill_id, tip, refund_due, no_average"
+CARRIED = ("reviewed, note, category_id, name_override, bill_id, tip, refund_due, refund_id, refund_late, "
+           "credit_id, no_average, pending_amount, pending, pending_id, posted_at")
 MATCH_DAYS_BEFORE = 3   # a posted charge can be dated this many days before its pending one
 MATCH_DAYS_AFTER = 14   # or this many after
-KEEP_GONE_DAYS = 14     # how long a removed pending charge waits to be matched
+KEEP_GONE_DAYS = 14     # how long a removed charge waits to be matched
 
 
-def _carry(conn, row, posted_id: str, posted_amount: float, pending_id: str) -> None:
+def _carry(conn, row, posted_id: str, posted_amount: float, old_id: str) -> None:
     """Give the posted charge what was done to its pending one (review, note, one-off name and
-    category, bill, tip) and remember the pending amount, so a tip or final total can be shown."""
+    category, bill, tip, refund, card credit) and remember the first pending amount, so a tip or
+    final total can be shown. Or to the posted one it replaces: then when that posted stays, too."""
     reviewed = row["reviewed"]
     if row["amount"] > 0 and posted_amount - row["amount"] > RECHECK_CHANGE * row["amount"]:
         reviewed = 0  # far more than a tip: worth a second look
+    first = row["amount"] if row["pending_amount"] is None else row["pending_amount"]
     conn.execute(
         "UPDATE transactions SET reviewed = MAX(reviewed, ?), note = COALESCE(note, ?), "
         "category_id = COALESCE(category_id, ?), name_override = COALESCE(name_override, ?), "
         "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), refund_due = COALESCE(refund_due, ?), "
-        "no_average = COALESCE(no_average, ?), pending_amount = ?, "
+        "refund_id = COALESCE(refund_id, ?), refund_late = COALESCE(refund_late, ?), "
+        "credit_id = COALESCE(credit_id, ?), no_average = COALESCE(no_average, ?), pending_amount = ?, "
         "pending_id = COALESCE(pending_id, ?), posted_at = COALESCE(posted_at, ?) WHERE source='plaid' AND id=?",
         (reviewed, row["note"], row["category_id"], row["name_override"], row["bill_id"], row["tip"], row["refund_due"],
-         row["no_average"],
-         row["amount"] if abs(row["amount"] - posted_amount) >= 0.005 else None, pending_id,
-         datetime.now(timezone.utc).isoformat(timespec="seconds"), posted_id))
+         row["refund_id"], row["refund_late"], row["credit_id"], row["no_average"],
+         first if abs(first - posted_amount) >= 0.005 else None, old_id if row["pending"] else row["pending_id"],
+         datetime.now(timezone.utc).isoformat(timespec="seconds") if row["pending"] else row["posted_at"], posted_id))
+    # What names the old charge names the posted one from now on: the charge it's the refund for, what
+    # was said about a payment in transit, and the year an IRA transfer counts for.
+    conn.execute("UPDATE transactions SET refund_id=? WHERE source='plaid' AND refund_id=?", (posted_id, old_id))
+    conn.execute("UPDATE OR IGNORE transit_choices SET txn_id=? WHERE txn_id=?", (posted_id, old_id))
+    conn.execute("UPDATE OR IGNORE contribution_years SET id=? WHERE id=?", (f"bill:{posted_id}", f"bill:{old_id}"))
     _carry_rule(conn, row, posted_id)
 
 
@@ -109,12 +126,15 @@ def _carry_rule(conn, row, posted_id: str) -> None:
 
 
 def carry_from_pending(conn, pending_id: str, posted_id: str, posted_amount: float) -> bool:
-    """When a pending charge posts and Plaid links the two, keep what was done to the pending one."""
-    row = conn.execute(f"SELECT amount, name, merchant, {CARRIED} FROM transactions WHERE source='plaid' AND id=?",
-                       (pending_id,)).fetchone()
+    """When a pending charge posts and Plaid links the two, keep what was done to the pending one (also
+    when an earlier sync already removed it)."""
+    find = f"SELECT amount, name, merchant, {CARRIED} FROM"
+    row = (conn.execute(f"{find} transactions WHERE source='plaid' AND id=?", (pending_id,)).fetchone()
+           or conn.execute(f"{find} pending_gone WHERE id=?", (pending_id,)).fetchone())
     if not row:
         return False
     _carry(conn, row, posted_id, posted_amount, pending_id)
+    conn.execute("DELETE FROM pending_gone WHERE id=?", (pending_id,))
     return True
 
 
@@ -140,6 +160,14 @@ def drop_linked_pending(conn) -> int:
         conn.execute("INSERT OR REPLACE INTO pending_merged (id, posted_id) VALUES (?, ?)", (r["id"], r["posted_id"]))
         conn.execute("DELETE FROM transactions WHERE source='plaid' AND id=?", (r["id"],))
     return len(rows)
+
+
+def drop_unsynced_pending(conn) -> int:
+    """Pending charges on accounts that no connection brings in any more (its bank was removed). Nothing
+    would ever post or remove them, and they'd keep counting in what's left until payday."""
+    where = "account_id NOT IN (SELECT account_id FROM accounts WHERE item_id IN (SELECT item_id FROM plaid_items))"
+    conn.execute(f"DELETE FROM pending_gone WHERE {where}")
+    return conn.execute(f"DELETE FROM transactions WHERE source='plaid' AND pending=1 AND {where}").rowcount
 
 
 def posted_candidates(conn, pending_id: str, limit: int = 8) -> list[dict]:
@@ -173,9 +201,8 @@ def match_gone(conn) -> int:
     exactly the same amount. The surest pairs go first: a shared word, then the closest amount, then
     the nearest date. With no such charge, what was done to the pending one stays with nobody.
     Returns how many were matched."""
-    conn.execute(f"DELETE FROM pending_gone WHERE gone_at < datetime('now', '-{KEEP_GONE_DAYS} days')")
     pairs = []
-    for g in conn.execute("SELECT * FROM pending_gone ORDER BY date").fetchall():
+    for g in conn.execute("SELECT * FROM pending_gone WHERE pending=1 ORDER BY date").fetchall():
         d = date.fromisoformat(g["date"])
         lo, hi = sorted((g["amount"], g["amount"] * (1 + RECHECK_CHANGE)))
         words = _words(g)
@@ -196,6 +223,29 @@ def match_gone(conn) -> int:
         conn.execute("DELETE FROM pending_gone WHERE id=?", (g["id"],))
         matched |= {g["id"], c["id"]}
     return len(matched) // 2
+
+
+def match_resent(conn, arrived: set[str], removed: set[str]) -> None:
+    """A posted charge Plaid takes back and sends again under a new id (the bank corrected its record)
+    keeps what was done to it, and isn't told again. The new one just arrived on the same account,
+    with a shop name that shares a word, for exactly the same amount: within a few days of the old
+    one when both come in one sync, on the same date when it comes later, so that a new purchase at
+    that shop isn't taken for it."""
+    for g in conn.execute("SELECT * FROM pending_gone WHERE pending=0 ORDER BY date").fetchall() if arrived else []:
+        d, near = date.fromisoformat(g["date"]), timedelta(days=MATCH_DAYS_BEFORE if g["id"] in removed else 0)
+        same = [c for c in conn.execute(  # posted_at: it's one of our pending charges that posted
+            "SELECT id, name, merchant, amount, date FROM transactions WHERE source='plaid' AND pending=0 "
+            "AND account_id=? AND posted_at IS NULL AND date BETWEEN ? AND ? AND ABS(amount - ?) < 0.005",
+            (g["account_id"], (d - near).isoformat(), (d + near).isoformat(), g["amount"]))
+            if c["id"] in arrived and _words(g) & _words(c)]
+        if not same:
+            continue
+        c = min(same, key=lambda c: abs((date.fromisoformat(c["date"]) - d).days))
+        _carry(conn, g, c["id"], c["amount"], g["id"])
+        conn.execute("INSERT OR IGNORE INTO push_told SELECT ? WHERE EXISTS (SELECT 1 FROM push_told WHERE id IN (?, ?))",
+                     (c["id"], g["id"], g["pending_id"]))
+        conn.execute("DELETE FROM pending_gone WHERE id=?", (g["id"],))
+        arrived.discard(c["id"])
 
 
 async def sync_item(db: Database, plaid: Plaid, item: dict) -> dict:
@@ -225,13 +275,22 @@ async def sync_item(db: Database, plaid: Plaid, item: dict) -> dict:
     else:
         raise RuntimeError("transactions sync kept changing during pagination")
 
+    today = datetime.now(PACIFIC).date()
     with db.connect() as conn:
+        # The history of a new connection or account arrives already reviewed, but for the last week.
+        # Later on, a purchase that comes late (a bank that was down) still has to be seen.
+        week_ago = (today - timedelta(days=INBOX_DAYS)).isoformat()
+        loading = not start_cursor or item["update_status"] != HISTORY_LOADED
+        new_accounts = {r["account_id"] for r in conn.execute(
+            "SELECT account_id FROM balance_history GROUP BY account_id HAVING MIN(day) >= ?",
+            ((today - timedelta(days=NEW_ACCOUNT_DAYS)).isoformat(),))}
+        arrived = {t["transaction_id"] for t in added} - {r["id"] for r in conn.execute("SELECT id FROM transactions")}
         linked = set()
         merged = {r["id"] for r in conn.execute("SELECT id FROM pending_merged")}
         for t in added + modified:
             if t.get("pending") and t["transaction_id"] in merged:
                 continue  # already merged into its posted charge
-            conn.execute(UPSERT, _txn_row(t))
+            conn.execute(UPSERT, _txn_row(t, t["date"] < week_ago and (loading or t["account_id"] in new_accounts)))
             # When a pending charge posts, Plaid sends the posted one with a
             # link back to the pending one, and removes the pending one (some
             # banks only later: until then it's merged here so it isn't counted twice).
@@ -243,18 +302,20 @@ async def sync_item(db: Database, plaid: Plaid, item: dict) -> dict:
                 conn.execute("DELETE FROM transactions WHERE source='plaid' AND id=? AND pending=1", (pid,))
         for tid in removed:
             if tid not in linked:
-                # Removed with no posted charge pointing to it: keep it a while to match by hand.
+                # Removed with no posted charge pointing to it: kept a while, to be matched.
                 conn.execute(f"INSERT OR REPLACE INTO pending_gone (id, account_id, date, name, merchant, amount, {CARRIED}) "
                              f"SELECT id, account_id, date, name, merchant, amount, {CARRIED} FROM transactions "
-                             "WHERE source='plaid' AND id=? AND pending=1", (tid,))
+                             "WHERE source='plaid' AND id=?", (tid,))
             conn.execute("DELETE FROM transactions WHERE source='plaid' AND id=?", (tid,))
+        conn.execute(f"DELETE FROM pending_gone WHERE gone_at < datetime('now', '-{KEEP_GONE_DAYS} days')")
         drop_linked_pending(conn)
+        match_resent(conn, arrived, set(removed))
         match_gone(conn)
         conn.execute("DELETE FROM pending_merged WHERE merged_at < datetime('now', '-60 days')")
         conn.execute(
-            "UPDATE plaid_items SET cursor=?, update_status=?, status='ok', error_code=NULL, "
-            "last_sync_at=? WHERE item_id=?",
-            (cursor, status, datetime.now(timezone.utc).isoformat(), item["item_id"]),
+            "UPDATE plaid_items SET cursor=?, status='ok', error_code=NULL, last_sync_at=?, "
+            "update_status=CASE update_status WHEN ? THEN update_status ELSE ? END WHERE item_id=?",
+            (cursor, datetime.now(timezone.utc).isoformat(), HISTORY_LOADED, status, item["item_id"]),
         )
     return {"added": len(added), "modified": len(modified), "removed": len(removed)}
 

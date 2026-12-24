@@ -42,6 +42,16 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.77:
+
+- Only the history of a new connection, or of an account added in the last few days, arrives already reviewed. A purchase that comes in more than a week late waits in To review like any other.
+- A posted charge keeps its pending one's refund, card credit, and in-transit choice. One the bank takes back and sends again under a new ID keeps its edits too, and isn't announced again.
+- A pending charge that grows by more than 30% before it posts goes back to To review.
+- Removing a bank connection takes its pending charges along. Those left by one removed earlier go when the server starts.
+- An account entered by hand stays listed after its only balance is removed, and correcting a balance keeps the money put in that was saved with it.
+- A month's review is asked for at most once a day and three times in all, until the month's notes change. A month without one says why (`no_review`).
+- A contribution past its limit says by how much (`over`, `ira_over`), and the share of income kept is left out below -100%.
+
 Version 2.2.76:
 
 - Investments, IRA contributions, and loans count live connections only. The history of a removed one is kept, and the same bank connected again counts once.

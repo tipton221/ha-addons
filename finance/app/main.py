@@ -44,7 +44,7 @@ from .ledger import (COLORS, categories, category_counts, colors_css, group_by_d
 from . import ask as plain_search, credits as card_credits, reviews as month_reviews
 from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
-from .sync import merge_pending, posted_candidates, refresh_accounts, sync_all
+from .sync import drop_unsynced_pending, merge_pending, posted_candidates, refresh_accounts, sync_all
 from .webhooks import Verifier, read_body
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -104,6 +104,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     seed_categories(db)
     with db.connect() as conn:
+        drop_unsynced_pending(conn)  # left by a bank removed before this was done along with it
         pair_transfers(conn)  # existing history, and after upgrading
 
     if db.get_kv("inbox_initialized") != "1":
@@ -204,7 +205,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 reviews.writing = {j["m"] for j in jobs}
                 for job in jobs:
                     if not claude.ready("insights") or not await reviews.write(job, today().isoformat()):
-                        break  # over the limit, switched off, or Claude can't be reached
+                        break  # over the limit, switched off, or no answer (one that can't be used is a try)
                     reviews.writing.discard(job["m"])
                     done += 1
                 await notify_recap()
@@ -742,13 +743,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """One transaction row as the app draws it, mirroring _txn.html. Amounts come formatted the way
         the page shows them (money out without a sign, money in with a minus, as YNAB does)."""
         tip, cat, bill = t["tip_info"], t["category_info"], t["bill"]
+        since = "first seen" if t["pending"] else "pending"  # it can change before it posts, too
         return {
             "source": t["source"], "id": t["id"], "peer": t.get("transfer_peer"),
             "name": t["display_name"], "pending": bool(t["pending"]),
             "in_transit": t["in_transit"]["other_name"] if t.get("in_transit") else None,
             "category": {"id": cat["id"], "name": cat["name"], "color": hex_color(cat.get("color"))} if cat else None,
             "tip": (f"Tip +{money(tip['amount'])}" + (f" · {tip['pct']}%" if tip.get("pct") is not None else "")) if tip else None,
-            "change": None if tip or not t["change"] else f"{'+' if t['change'] > 0 else ''}{money(t['change'])} since pending",
+            "change": None if tip or not t["change"] else f"{'+' if t['change'] > 0 else ''}{money(t['change'])} since {since}",
             "transfer": f"{'To' if t['transfer']['out'] else 'From'} {t['transfer']['account']}" if t["transfer"] else None,
             "bill": {"id": bill["id"], "name": bill["name"], "color": hex_color(bill.get("color"), "purple")} if bill else None,
             "credit": credit_badge(t),  # the card credit this money in counts toward
@@ -2203,20 +2205,26 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             return {"id": c["id"], "amount": money(c["amount"]), "year": c["year"], "years": years,
                     "detail": f"{shortdate(c['date'])} · {c['name'] or (c['subtype'] or '').capitalize()} · "
                               f"{c['account']} · from {c['source']}"}
+
+        def used(amount, limit, rest):
+            """"$2,700.00 of $7,500.00", then the rest of the line, or how far past the limit it is."""
+            return (f"{money(amount)} of {money(limit)} · "
+                    + (f"{money(amount - limit)} over the limit" if amount > limit else rest))
         years = []
         for y in lim["years"]:
-            left = money(y["ira_limit"] - y["ira"]) if y["ira"] < y["ira_limit"] else "$0.00"
             plans = []
             for p in y["plans"]:
                 entered = p["amount"] is not None
                 plans.append({"plan": p["plan"], "label": p["label"], "amount": p["amount"],
                               "pct": min(100.0, round(100 * p["amount"] / p["limit"], 1)) if entered else None,
-                              "line": (f"{money(p['amount'])} of {money(p['limit'])} · your own contributions, all employers"
+                              "over": entered and p["amount"] > p["limit"],
+                              "line": (used(p["amount"], p["limit"], "your own contributions, all employers")
                                        if entered else f"Not entered · limit {money(p['limit'])}")})
             years.append({"year": y["year"],
                           "title": f"{y['year']}" + ("" if y["known"] else " (limits not yet published, using the latest)"),
                           "ira_pct": min(100.0, round(100 * y["ira"] / y["ira_limit"], 1)),
-                          "ira_line": f"{money(y['ira'])} of {money(y['ira_limit'])} · {left} left",
+                          "ira_line": used(y["ira"], y["ira_limit"], f"{money(y['ira_limit'] - y['ira'])} left"),
+                          "ira_over": y["ira"] > y["ira_limit"],
                           "ira_editable": bool(y["ira_items"] or y["ira_ignored"] or lim["ira_accounts"]),
                           "ira_items": [item(c) for c in y["ira_items"]],
                           "ira_ignored": [item(c) for c in y["ira_ignored"]], "plans": plans})
@@ -2322,7 +2330,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 hint = (("Plaid hasn't saved a balance for this account yet, so today's value is worked out from its "
                          "transactions." if a["source"] == "estimate" else "Plaid updates this balance on every sync.")
                         + " Leave it out if it shouldn't count in net worth, for example an account you closed or don't own.")
-            out.append({"id": a["id"], "name": a["name"], "value": money(a["value"]), "debt": a["debt"], "subtitle": sub,
+            out.append({"id": a["id"], "name": a["name"], "debt": a["debt"], "subtitle": sub,
+                        "value": money(a["value"]) if a["value"] is not None else "No balance",
                         "editable": a["editable"], "manual": a["manual"], "kind": a["subtype"],
                         "tracked": a["id"] in tracked, "hint": hint,
                         "history": [{"day": h["day"], "label": shortdate(h["day"]), "balance": money(h["balance"]),
@@ -2581,9 +2590,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 rows.append({"id": int(cid) if c else None, "name": c["name"] if c else "Other",
                              "color": hex_color(c["color"] if c else None), "value": v, "search": search_path(m["m"], cid)})
             return sorted(rows, key=lambda r: -r["value"])
-        written = month_reviews.saved(db) if claude.settings()["insights"] else {}
+        asks = claude.settings()["insights"]
+        written = month_reviews.saved(db) if asks else {}
         noted = month_reviews.notes(db)
+        spent = [m["m"] for m in flow if m["cats"]]
         months = [{"m": m["m"], "review": review_json(written.get(m["m"]), m["m"]), "note": noted.get(m["m"]),
+                   # Why there's no review, when Claude is set up to write one.
+                   "no_review": (reviews.why_not(m["m"], spent, noted, now)
+                                 if asks and claude.configured and m["m"] not in written else None),
                    "label": month_short(m["m"]), "income": m["income"], "spending": m["spending"],
                    # Spending marked "leave out of averages": in the total, not in the average the app draws.
                    "no_average": round(sum(m["once"].values()), 2),
@@ -2639,7 +2653,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         except ValueError:
             raise HTTPException(400, "Month must look like 2026-11")
         month_reviews.set_note(db, m, " ".join(str(body.get("text") or "").split())[:300])
-        if claude.ready("insights") and m in month_reviews.saved(db):
+        if claude.ready("insights") and (m in month_reviews.saved(db) or m in month_reviews.failed(db)):
             reviews.writing = reviews.writing | {m}  # so the app shows it's on its way
         keep_task(asyncio.create_task(write_reviews()))
         return {"ok": True}
@@ -2715,9 +2729,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 put_in = round(num(flow), 2) if str(flow or "").strip() else None
             except ValueError:
                 raise HTTPException(400, "Enter the money put in as a number")
+            # Correcting a day's balance keeps the money put in that was saved with it, unless a new amount comes along.
             conn.execute("INSERT INTO manual_balances (account_id, day, balance, flow) VALUES (?, ?, ?, ?) "
-                         "ON CONFLICT(account_id, day) DO UPDATE SET balance=excluded.balance, flow=excluded.flow",
-                         (aid, day, amount, put_in))
+                         "ON CONFLICT(account_id, day) DO UPDATE SET balance=excluded.balance, "
+                         "flow=COALESCE(excluded.flow, manual_balances.flow)", (aid, day, amount, put_in))
 
     @app.post("/api/balances")
     async def add_balance(request: Request):
@@ -2951,9 +2966,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/plaid/items/{item_id}/remove")
     async def remove_connection(item_id: str):
-        """Remove a bank connection: Plaid forgets it and nothing syncs from it again. Its transactions
-        stay. Its accounts are archived and left out of net worth, and their balances are set to zero,
-        since a balance that no longer updates would keep counting in what's left through payday."""
+        """Remove a bank connection: Plaid forgets it and nothing syncs from it again. Its posted
+        transactions stay. Its accounts are archived and left out of net worth, their balances are set to
+        zero and their pending charges are dropped, since what no longer updates would keep counting in
+        what's left through payday."""
         with db.connect() as conn:
             row = conn.execute("SELECT access_token, institution FROM plaid_items WHERE item_id=?", (item_id,)).fetchone()
         if not row:
@@ -2970,6 +2986,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             conn.execute("UPDATE accounts SET bank_name=?, visibility='archived', in_net_worth=0, "
                          "current_balance=0, available_balance=0 WHERE item_id=?", (row["institution"], item_id))
             conn.execute("DELETE FROM plaid_items WHERE item_id=?", (item_id,))
+            drop_unsynced_pending(conn)
         return {"ok": True}
 
     async def load_accounts(item_id: str) -> None:

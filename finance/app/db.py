@@ -342,6 +342,10 @@ class Database:
             ],
             "pending_gone": [
                 ("refund_due", "TEXT"), ("no_average", "INTEGER"),
+                ("refund_id", "TEXT"), ("refund_late", "INTEGER"), ("credit_id", "INTEGER"),
+                ("pending_amount", "REAL"),
+                ("pending", "INTEGER NOT NULL DEFAULT 1"),   # 0: a posted charge, in case it comes again under a new id
+                ("pending_id", "TEXT"), ("posted_at", "TEXT"),
             ],
             "loans": [
                 ("original", "REAL"),        # amount borrowed, for the paid-off progress bar
