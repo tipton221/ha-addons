@@ -44,7 +44,7 @@ def in_transit(db: Database, today: date) -> dict:
             "SELECT account_id, name, display_name, type, in_net_worth FROM accounts WHERE source='plaid'")}
         rows = [dict(r) for r in conn.execute(
             "SELECT id, account_id, date, name, merchant, amount, pending, category, category_detail, category_id "
-            "FROM transactions WHERE source='plaid' AND transfer_peer IS NULL AND amount != 0 AND date >= ? "
+            "FROM transactions WHERE source='plaid' AND transfer_peer IS NULL AND no_transfer IS NULL AND amount != 0 AND date >= ? "
             "ORDER BY date, rowid", (since,))]
         # Where each account's past transfers went: (account, direction, merchant key) -> peer accounts.
         history = [dict(r) for r in conn.execute(
@@ -61,6 +61,10 @@ def in_transit(db: Database, today: date) -> dict:
         """In a category that counts as a transfer (Transfers and payments), as the lists show it."""
         cid = r["category_id"] or rule_cats.get(merchant_key(r)) or _default_category(r, by_name)
         return (cats.get(cid) or {}).get("kind") == "transfer"
+
+    def card_purchase(r: dict) -> bool:
+        """Money out of a card, which is never one side of a transfer (as in ledger.pair_transfers)."""
+        return r["amount"] > 0 and (accts.get(r["account_id"]) or {}).get("type") == "credit"
 
     # Only transfers with the same bank description as past paired ones: an account's other
     # transfers (fees, interest, contributions to accounts that never show them) are left alone.
@@ -87,7 +91,7 @@ def in_transit(db: Database, today: date) -> dict:
         if r["id"] in used or not is_transfer(r):
             continue
         a = accts.get(r["account_id"])
-        if not a or a["type"] not in TRIGGER_TYPES:
+        if not a or a["type"] not in TRIGGER_TYPES or card_purchase(r):
             continue
         choice = choices.get(r["id"])
         if choice == "":
@@ -95,10 +99,12 @@ def in_transit(db: Database, today: date) -> dict:
         other = choice or guess(r)
         if not other or other == r["account_id"] or other not in accts:
             continue  # nothing to go on: transfers to accounts that never show the other side
+        if choice is None and r["amount"] < 0 and accts[other]["type"] == "credit":
+            continue  # a deposit doesn't come from a card
         day = date.fromisoformat(r["date"])
         match = None
         for m in by_account.get(other, []):
-            if m["id"] in used or _cents(m["amount"]) != -_cents(r["amount"]):
+            if m["id"] in used or card_purchase(m) or _cents(m["amount"]) != -_cents(r["amount"]):
                 continue
             if abs((date.fromisoformat(m["date"]) - day).days) <= WAIT_DAYS:
                 match = m

@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
@@ -36,16 +37,18 @@ from .investments import PLANS, limits, returns
 from .loans import loans
 from .answers import Answers
 from .apns import APNs
-from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
+from .alerts import Alerts, Backoff, alert_id
+from .push import (broken_keys, keep_list, kinds as push_kinds, listed, new_issues, new_purchases, send as push_send,
+                   set_kinds as set_push_kinds, vapid_keys)
 from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, pay_days, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations, unusual,
                        spending_rows, add_up)
-from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
+from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve, set_no_transfer,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
 from . import ask as plain_search, credits as card_credits, reviews as month_reviews
 from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
-from .sync import drop_unsynced_pending, forget_item, merge_pending, posted_candidates, refresh_accounts, sync_all
+from .sync import CLOSED, drop_unsynced_pending, forget_item, merge_pending, posted_candidates, refresh_accounts, sync_all
 from .webhooks import Verifier, read_body
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -54,6 +57,12 @@ log = logging.getLogger("finance")
 HERE = Path(__file__).parent
 PACIFIC = ZoneInfo("America/Los_Angeles")
 BADGE_CHECK_SECONDS = 10  # how often the app badge is compared with the count of things to review
+LATE_AFTER = timedelta(hours=12)   # how long a bank may go without a sync before that's worth telling
+LATE_CHECK_SECONDS = 5 * 60
+LATE_GRACE = 15 * 60   # seconds after a start before that's looked at: the first sync comes first
+ENDS_AFTER_DAYS = 7    # a bank says this long before that it will ask for a new sign-in, if it names no day
+CLOSED_NEWS_DAYS = 4   # how long after it went missing an account its bank stopped listing is still news
+ENDING = ("PENDING_DISCONNECT", "PENDING_EXPIRATION")
 AASA_PATH = "/.well-known/apple-app-site-association"
 WEBHOOK_PATH = "/plaid/webhook"
 WEBHOOK_DELAY = 10   # seconds: a burst of webhooks (one per connection or product) runs one sync
@@ -77,6 +86,22 @@ def csp(nonce: str) -> str:
         f"img-src 'self' data: https://*.plaid.com; style-src 'self' 'nonce-{nonce}'; base-uri 'none'; "
         "form-action 'self'; frame-ancestors 'none'"
     )
+
+
+def moment(iso: str) -> datetime:
+    """A saved time (UTC, whether or not it says so) in Pacific time."""
+    dt = datetime.fromisoformat(iso)
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(PACIFIC)
+
+
+def ending_day(message: dict) -> str:
+    """The day (Pacific) a bank stops syncing without a new sign-in, from Plaid's webhook about it."""
+    for field in ("disconnect_time", "consent_expiration_time"):
+        try:
+            return moment(str(message[field]).replace("Z", "+00:00")).date().isoformat()
+        except (KeyError, ValueError):
+            continue
+    return (datetime.now(PACIFIC).date() + timedelta(days=ENDS_AFTER_DAYS)).isoformat()
 
 
 def shortdate(d: str | None, today: datetime | None = None) -> str:
@@ -152,16 +177,18 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     async def after_sync() -> dict:
         """The notifications a sync leads to, then the main screens' answers, ready before they're asked for."""
-        sent: dict = {}
-        try:
-            sent["push"] = await notify_after_sync()
-            sent["price_push"] = await notify_price_changes()
-            sent["credit_push"] = await notify_credits()
-        except Exception:
-            log.exception("Push notification failed")
+        sent = await alerts.send()
+        await settle_badge()  # before the answers: recording it makes them old
         await warm()
         keep_task(asyncio.create_task(write_reviews()))
-        return sent
+        return {"alerts": sent}
+
+    async def sync_quietly(what: str) -> None:
+        """A sync nobody waits for: a failure is logged, and the next one tries again."""
+        try:
+            await run_sync()
+        except Exception:
+            log.exception("%s failed", what)
 
     review_lock = asyncio.Lock()
 
@@ -182,19 +209,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 out.append(f"{b['name']} went from ${b['price_change']['from']:,.0f} to ${b['price_change']['to']:,.0f}")
         return out
 
-    async def notify_recap() -> int:
-        """Once, in the first week of a month and not before 9 AM: last month's review is ready."""
-        now = datetime.now(PACIFIC)
-        m = (now.date().replace(day=1) - timedelta(days=1)).isoformat()[:7]
-        review = month_reviews.saved(db).get(m)
-        if (now.day > 7 or now.hour < 9 or not review or review["partial"] or (db.get_kv("recap_told") or "") >= m):
-            return 0
-        db.set_kv("recap_told", m)
-        if not push_kinds(db)["recap"]:
-            return 0
-        return await notify({"title": f"Your {calendar.month_name[int(m[5:])]} recap", "body": review["headline"],
-                             "badge": inbox_count() + account_issues(), "url": "/insights"})
-
     async def write_reviews() -> int:
         """Have Claude write the months that are new or changed, one at a time. Returns how many it answered."""
         done = 0
@@ -209,7 +223,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                         break  # over the limit, switched off, or no answer (one that can't be used is a try)
                     reviews.writing.discard(job["m"])
                     done += 1
-                await notify_recap()
+                await alerts.send("recap")
             except Exception:
                 log.exception("Couldn't write the month reviews")
             finally:
@@ -218,6 +232,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             await warm()
         return done
 
+    started = time.monotonic()
     running: set[asyncio.Task] = set()
 
     def keep_task(task: asyncio.Task) -> None:
@@ -277,39 +292,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "text": f"{len(soon)} card credit{'s' if len(soon) > 1 else ''} · {money(total)} left · "
                         f"{'ends' if len(soon) == 1 else 'first ends'} {when}"}
 
-    async def notify_credits() -> int:
-        """One reminder, in the daytime, listing credits with money left that end within 5 days
-        (each credit once per period). They stay on Insights and in the Inbox until they end."""
-        if not 9 <= datetime.now(PACIFIC).hour < 21 or not push_kinds(db)["credits"]:
-            return 0
-        told = set(json.loads(db.get_kv("credit_told") or "[]"))
-        soon = card_credits.soon(await run_in_threadpool(credit_status))
-        fresh = [c for c in soon if f"{c['id']}:{c['start'].isoformat()}" not in told]
-        if not fresh:
-            return 0
-        keep = {k for k in told if k.split(":")[1] >= (today() - timedelta(days=400)).isoformat()}
-        db.set_kv("credit_told", json.dumps(sorted(keep | {f"{c['id']}:{c['start'].isoformat()}" for c in fresh})))
-        lines = [f"{c['name']} {money(c['left'])} by {shortdate(c['end'].isoformat())}" for c in fresh]
-        title = "A card credit ends soon" if len(fresh) == 1 else f"{len(fresh)} card credits end soon"
-        return await notify({"title": title, "body": ", ".join(lines) + ".",
-                             "badge": inbox_count() + account_issues(), "url": "/insights"})
-
-    async def notify_price_changes() -> int:
-        """One notification for bills that newly charged a different price (each price told once).
-        The change stays on the bill in Bills until it's updated or ignored."""
-        if not push_kinds(db)["prices"]:
-            return 0
-        told = set(json.loads(db.get_kv("price_told") or "[]"))
-        changes = [b for b in await run_in_threadpool(bill_status, db, today()) if b.get("price_change")]
-        fresh = [b for b in changes if f"{b['id']}:{b['price_change']['to']:.2f}" not in told]
-        if not fresh:
-            return 0
-        db.set_kv("price_told", json.dumps(sorted(told | {f"{b['id']}:{b['price_change']['to']:.2f}" for b in fresh})))
-        lines = [f"{b['name']} {money(b['price_change']['from'])} → {money(b['price_change']['to'])}" for b in fresh]
-        title = "A bill changed price" if len(fresh) == 1 else f"{len(fresh)} bills changed price"
-        return await notify({"title": title, "body": ", ".join(lines) + ". Open Bills to update it.",
-                             "badge": inbox_count() + account_issues(), "url": "/bills"})
-
     apns = APNs(settings.data_dir / "apns.p8", settings.apns_key_id, settings.apple_app_id)
 
     async def notify(message: dict, skip: str = "") -> int:
@@ -322,37 +304,168 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """Who sends the pushes (required by push services): the app's own address."""
         return settings.public_url if settings.public_url.startswith("https://") else "mailto:finance@localhost.invalid"
 
-    def broken_items() -> list[dict]:
+    def reaches() -> bool:
+        """Whether any device has notifications on."""
         with db.connect() as conn:
-            return [dict(r) for r in conn.execute(
-                "SELECT item_id, institution FROM plaid_items WHERE status != 'ok'")]
+            return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM push_subs) OR EXISTS(SELECT 1 FROM apns_devices)").fetchone()[0])
 
-    async def notify_after_sync() -> int:
-        """A notification for new transactions to review or a connection that broke, with the badge."""
+    async def alert(message: dict) -> int:
+        """Send one of the messages below, with the badge as it is now. Returns how many devices accepted it."""
+        n = badge_count()
+        sent = await notify({**message, "badge": n})
+        if sent:
+            db.set_kv("push_last_badge", str(n))
+            db.set_kv("apns_badge", str(n))  # the notification sets the app's badge
+        return sent
+
+    alerts = Alerts(alert, reaches)
+
+    def sign_ins() -> list[dict]:
+        """Banks that need a new sign-in: they stopped syncing for want of one, or will on a day they named
+        (ends_at). Once that day has gone by without trouble, there's nothing to do any more."""
         with db.connect() as conn:
-            if not (conn.execute("SELECT 1 FROM push_subs LIMIT 1").fetchone()
-                    or conn.execute("SELECT 1 FROM apns_devices LIMIT 1").fetchone()):
-                return 0
-        rows = await run_in_threadpool(lambda: resolve(db, list_transactions(db, reviewed=False, limit=300)))
-        message = after_sync_message(db, rows, broken_items(), inbox_count() + account_issues())
-        if not message:
-            return 0
-        db.set_kv("push_last_badge", str(message["badge"]))
-        db.set_kv("apns_badge", str(message["badge"]))  # the notification sets the app's badge
-        return await notify(message)
+            found = [dict(r) for r in conn.execute(
+                "SELECT item_id, institution, status, ends_at FROM plaid_items "
+                "WHERE status='login_required' OR ends_at >= ? ORDER BY institution", (today().isoformat(),))]
+        return [{**i, "ends": shortdate(i["ends_at"]) if i["status"] != "login_required" else None} for i in found]
+
+    def late_syncs() -> list[dict]:
+        """Banks that haven't synced for half a day, whatever the reason, with when they last did (since).
+        One waiting for a sign-in isn't among them: that's said already."""
+        now = datetime.now(timezone.utc)
+        with db.connect() as conn:
+            items = [dict(r) for r in conn.execute(
+                "SELECT item_id, institution, COALESCE(last_sync_at, created_at) AS at FROM plaid_items "
+                "WHERE status != 'login_required' ORDER BY institution")]
+        return [{**i, "since": moment(i["at"])} for i in items if now - moment(i["at"]) >= LATE_AFTER]
+
+    def since_text(at: datetime) -> str:
+        return at.strftime("%b %-d, %-I:%M %p")
+
+    @alerts.source("transactions")
+    def purchase_alert():
+        return new_purchases(db, resolve(db, list_transactions(db, reviewed=False, limit=300)))
+
+    @alerts.source("connections")
+    def sign_in_alert():
+        return new_issues(db, sign_ins())
+
+    @alerts.source("late")
+    def late_alert():
+        """Banks that stopped syncing without asking for a sign-in: each once, until it syncs again."""
+        if plaid is None or time.monotonic() - started < LATE_GRACE:
+            return None
+        late = late_syncs()
+        keys, before = {f"{i['item_id']}:{i['at']}" for i in late}, listed(db, "late_told")
+        fresh = [i for i in late if f"{i['item_id']}:{i['at']}" not in before]
+        if not fresh or not push_kinds(db)["connections"]:
+            return None
+        names = [i["institution"] or "A bank" for i in fresh]
+        title = f"{names[0]} hasn't synced" if len(fresh) == 1 else f"{len(fresh)} banks haven't synced"
+        body = (f"Nothing new since {since_text(min(i['since'] for i in fresh))}"
+                + (f" from {', '.join(names)}" if len(fresh) > 1 else "") + ". Finance keeps trying by itself.")
+        return ({"title": title, "body": body, "url": "/accounts", "id": alert_id("late", keys - before)},
+                lambda: keep_list(db, "late_told", keys))
+
+    @alerts.source("closed")
+    def closed_alert():
+        """Accounts their bank stopped listing, which were archived for it: each once, while it's news."""
+        since = (datetime.now(PACIFIC) - timedelta(days=CLOSED_NEWS_DAYS)).isoformat()
+        with db.connect() as conn:
+            closed = [dict(r) for r in conn.execute(
+                "SELECT account_id, COALESCE(display_name, name) AS name, bank_name FROM accounts WHERE source='plaid' "
+                "AND item_id LIKE ? AND missing_since >= ? AND COALESCE(was_visibility, '') != 'archived' ORDER BY name",
+                (CLOSED + "%", since))]
+        ids, before = {a["account_id"] for a in closed}, listed(db, "closed_told")
+        fresh = [a for a in closed if a["account_id"] not in before]
+        if not fresh or not push_kinds(db)["connections"]:
+            return None
+        names = ", ".join(a["name"] for a in fresh)
+        title = (f"{fresh[0]['bank_name'] or 'A bank'} no longer lists {names}" if len(fresh) == 1
+                 else f"{len(fresh)} accounts are no longer listed")
+        body = (f"{names}. " if len(fresh) > 1 else "") + "It's archived with a balance of $0.00. Its history stays."
+        if len(fresh) > 1:
+            body = body.replace("It's", "They're").replace("Its", "Their")
+        return ({"title": title, "body": body, "url": "/accounts", "id": alert_id("closed", ids - before)},
+                lambda: keep_list(db, "closed_told", ids))
+
+    @alerts.source("prices")
+    def price_alert():
+        """Bills that newly charged a different price (each price once). The change stays on the bill in
+        Recurring until it's updated or ignored."""
+        if not push_kinds(db)["prices"]:
+            return None
+        before = listed(db, "price_told")
+        fresh = {f"{b['id']}:{b['price_change']['to']:.2f}": b for b in bill_status(db, today()) if b.get("price_change")}
+        fresh = {k: b for k, b in fresh.items() if k not in before}
+        if not fresh:
+            return None
+        lines = [f"{b['name']} {money(b['price_change']['from'])} → {money(b['price_change']['to'])}" for b in fresh.values()]
+        title = "A bill changed price" if len(fresh) == 1 else f"{len(fresh)} bills changed price"
+        return ({"title": title, "body": ", ".join(lines) + ". Open Recurring to update it.", "url": "/bills",
+                 "id": alert_id("prices", fresh)}, lambda: keep_list(db, "price_told", before | set(fresh)))
+
+    @alerts.source("credits")
+    def credit_alert():
+        """In the daytime, card credits with money left that end within 5 days (each once per period). They
+        stay on Recurring and in the Inbox until they end."""
+        if not 9 <= datetime.now(PACIFIC).hour < 21 or not push_kinds(db)["credits"]:
+            return None
+        before = listed(db, "credit_told")
+        fresh = {f"{c['id']}:{c['start'].isoformat()}": c for c in card_credits.soon(credit_status())}
+        fresh = {k: c for k, c in fresh.items() if k not in before}
+        if not fresh:
+            return None
+        keep = {k for k in before if k.split(":")[1] >= (today() - timedelta(days=400)).isoformat()}
+        lines = [f"{c['name']} {money(c['left'])} by {shortdate(c['end'].isoformat())}" for c in fresh.values()]
+        title = "A card credit ends soon" if len(fresh) == 1 else f"{len(fresh)} card credits end soon"
+        return ({"title": title, "body": ", ".join(lines) + ".", "url": "/bills?section=credits",
+                 "id": alert_id("credits", fresh)}, lambda: keep_list(db, "credit_told", keep | set(fresh)))
+
+    @alerts.source("recap")
+    def recap_alert():
+        """In the first week of a month, not before 9 AM: last month's review is ready."""
+        now = datetime.now(PACIFIC)
+        m = (now.date().replace(day=1) - timedelta(days=1)).isoformat()[:7]
+        review = month_reviews.saved(db).get(m)
+        if now.day > 7 or now.hour < 9 or not review or review["partial"] or (db.get_kv("recap_told") or "") >= m:
+            return None
+        if not push_kinds(db)["recap"]:
+            db.set_kv("recap_told", m)
+            return None
+        return ({"title": f"Your {calendar.month_name[int(m[5:])]} recap", "body": review["headline"], "url": "/insights",
+                 "id": alert_id("recap", [m])}, lambda: db.set_kv("recap_told", m))
+
+    badge_retry = Backoff()
+
+    async def settle_badge() -> None:
+        """Keep the app's badge the same on every device: when the count of things to review or fix changes
+        (reviewed on one device, a connection fixed), set it everywhere, and at zero clear the
+        notifications shown. One that no device took is sent again later."""
+        n = badge_count()
+        if badge_retry.waiting or str(n) == (db.get_kv("apns_badge") or "0"):
+            return
+        with db.connect() as conn:
+            devices = conn.execute("SELECT EXISTS(SELECT 1 FROM apns_devices)").fetchone()[0]
+        if devices and not await apns.settle(db, n):
+            badge_retry.failed()
+            return
+        badge_retry.worked()
+        db.set_kv("apns_badge", str(n))
 
     async def badge_loop():
-        """Keep the app's badge the same on every device, as Parcel does: when the count of things
-        to review or fix changes (reviewed on one device, a connection fixed), set it everywhere,
-        and at zero clear the notifications shown."""
+        """What can't wait for the next sync: the badge, an alert that couldn't be sent, and syncs that
+        stopped coming."""
+        looked = time.monotonic()
         while True:
             await asyncio.sleep(BADGE_CHECK_SECONDS)
             try:
-                n = inbox_count() + account_issues()
-                if str(n) != (db.get_kv("apns_badge") or "0"):
-                    db.set_kv("apns_badge", str(n))
-                    await apns.badge(db, n)
-                    await apns.refresh(db, {"badge": n, "clear": n == 0})
+                await settle_badge()
+                if alerts.retry.due:
+                    await alerts.send()
+                elif time.monotonic() - looked >= LATE_CHECK_SECONDS:
+                    looked = time.monotonic()
+                    await alerts.send("late")
             except Exception:
                 log.exception("Badge update failed")
 
@@ -370,10 +483,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     verifier = Verifier(plaid) if plaid is not None else None
     webhook_task: asyncio.Task | None = None
+    webhook_again = False  # one more came while the sync for an earlier one was running
 
     async def plaid_webhook(request: Request) -> Response:
         """Plaid has new data (or news about a connection): sync soon. One sync covers a burst."""
-        nonlocal webhook_task
+        nonlocal webhook_task, webhook_again
         token = request.headers.get("plaid-verification")
         if verifier is None or not token:
             return JSONResponse({"error": "not verified"}, status_code=401)
@@ -383,20 +497,26 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         if not await verifier.verify(token, body):
             return JSONResponse({"error": "not verified"}, status_code=401)
         try:
-            item_id = str(json.loads(body).get("item_id") or "")
-        except ValueError:
+            message = json.loads(body)
+            item_id = str(message.get("item_id") or "")
+        except (ValueError, AttributeError):
             return JSONResponse({"error": "bad body"}, status_code=400)
         with db.connect() as conn:
             known = conn.execute("SELECT 1 FROM plaid_items WHERE item_id=?", (item_id,)).fetchone()
         if known:
             db.set_kv("plaid_webhook_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            if message.get("webhook_type") == "ITEM" and message.get("webhook_code") in ENDING:
+                with db.connect() as conn:
+                    conn.execute("UPDATE plaid_items SET ends_at=? WHERE item_id=?", (ending_day(message), item_id))
+                keep_task(asyncio.create_task(alerts.send("connections")))
+            webhook_again = True
             if webhook_task is None or webhook_task.done():
                 async def later():
-                    await asyncio.sleep(WEBHOOK_DELAY)
-                    try:
-                        await run_sync()
-                    except Exception:
-                        log.exception("Sync after a webhook failed")
+                    nonlocal webhook_again
+                    while webhook_again:
+                        await asyncio.sleep(WEBHOOK_DELAY)
+                        webhook_again = False  # any that come from here on may be about something newer
+                        await sync_quietly("Sync after a webhook")
                 webhook_task = asyncio.create_task(later())
         return JSONResponse({"ok": True})
 
@@ -445,11 +565,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     templates.env.globals["inbox_count"] = inbox_count  # the badge on the Inbox tab
 
     def account_issues() -> int:
-        """Things to fix on the Accounts tab: a bank connection that needs signing in again or failed,
-        or one waiting for investment access."""
+        """Things to fix in Settings: a bank connection that needs a new sign-in, or one waiting for
+        investment access."""
         with db.connect() as conn:
-            n = conn.execute("SELECT COUNT(*) FROM plaid_items WHERE status != 'ok' OR investments = 'consent'").fetchone()[0]
-        return n
+            return conn.execute("SELECT COUNT(*) FROM plaid_items WHERE status='login_required' OR ends_at >= ? "
+                                "OR investments = 'consent'", (today().isoformat(),)).fetchone()[0]
+
+    def badge_count() -> int:
+        """The number on the app's icon: what there is to review and to fix."""
+        return inbox_count() + account_issues()
     templates.env.globals["account_issues"] = account_issues
     templates.env.globals["category"] = category
     templates.env.filters["shortdate"] = shortdate
@@ -697,10 +821,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         pending_only = bool(pending)
         rest = resolve(db, all_list(chosen, pending=pending_only))
         cov = coverage(db, schedule(), today())
+        attention_names = [i["institution"] or "A bank" for i in sign_ins()]
         with db.connect() as conn:
-            attention_names = [r["institution"] or "A bank" for r in conn.execute(
-                "SELECT institution FROM plaid_items WHERE status != 'ok' ORDER BY institution")]
-            attention = len(attention_names)
             pending_count = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid' AND pending=1 "
                                          + (f"AND account_id IN ({','.join('?' * len(chosen))})" if chosen else ""),
                                          tuple(chosen)).fetchone()["n"]
@@ -713,7 +835,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "upcoming_out": sum(b["amount"] for b in upcoming if b["kind"] != "income"),
             "upcoming_in": sum(b["amount"] for b in upcoming if b["kind"] == "income"),
             "settings": settings, "plaid_ready": plaid is not None, "inbox": inbox, "cov": cov,
-            "attention": attention, "attention_names": attention_names, "last_sync": db.get_kv("last_sync_at"),
+            "attention": len(attention_names), "attention_names": attention_names, "last_sync": db.get_kv("last_sync_at"),
             "groups": group_by_date(rest, today()), "more": page_after(rest),
             "accounts": plaid_accounts(), "selected": selected, "chosen": chosen, "pending_only": pending_only,
             "pending_count": pending_count,
@@ -911,6 +1033,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "similar": similar_merchants(t["merchant_key"], keys),
             "merchant_rows": merchant_rows(t, keys),
             "no_average": bool(t.get("no_average")),  # left out of averages
+            # The other account when it's one side of a transfer, and whether it was said not to be one.
+            "transfer": t["transfer"], "no_transfer": bool(t.get("no_transfer")),
             "credit_choices": credit_choices() if t["amount"] < 0 else [],
             "credit_choice": t.get("credit_id"),
             "refund": {"due": t.get("refund_due"), "line": refund_line(t, money, shortdate),
@@ -1152,6 +1276,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             with db.connect() as conn:
                 conn.execute("UPDATE transactions SET no_average=? WHERE source=? AND id=?",
                              (1 if body["no_average"] else None, source, tid))
+        if "no_transfer" in body:  # true: not a transfer between two accounts; false: work it out again
+            with db.connect() as conn:
+                set_no_transfer(conn, tid, bool(body["no_transfer"]))
         if "refund_days" in body:  # a number of days from today, or null to stop expecting one
             days = body["refund_days"]
             due = None
@@ -1267,8 +1394,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "in_net_worth": a.get("in_net_worth") != 0,
                 "warn": "Archived but the balance is not zero, so it still counts in coverage."
                         if a["visibility"] == "archived" and abs(a.get("current_balance") or 0) >= 0.005 else None,
+                "note": f"Its bank stopped listing it on {shortdate(a['missing_since'][:10])}"
+                        if a.get("missing_since") and (a.get("item_id") or "").startswith(CLOSED) else None,
             })
         connections = []
+        asked, late = {i["item_id"]: i for i in sign_ins()}, {i["item_id"]: i for i in late_syncs()}
         for i in items:
             parts = [f"Synced {local(i['last_sync_at'])}" if i["last_sync_at"] else "Not synced yet"]
             if i["update_status"] and i["update_status"] != "HISTORICAL_UPDATE_COMPLETE":
@@ -1279,9 +1409,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 parts.append("with investments")
             elif i["investments"] == "unsupported":
                 parts.append("investments not available here")
-            ok = i["status"] == "ok"
+            ok, trouble = i["item_id"] not in asked, None
+            if not ok:
+                ends = asked[i["item_id"]]["ends"]
+                trouble = f"Sign in by {ends}, or it stops syncing" if ends else "Stopped syncing. Sign in again"
+            elif i["item_id"] in late:
+                trouble = f"Nothing new since {since_text(late[i['item_id']]['since'])}. Finance keeps trying by itself."
             connections.append({
                 "id": i["item_id"], "name": i["institution"] or "Unnamed connection", "ok": ok,
+                "trouble": trouble,  # what's wrong, in words (ok is false only when a sign-in fixes it)
                 "subtitle": " · ".join(parts),
                 "add_investments": ("Allow investments" if i["investments"] == "consent" else "Add investments")
                     if ok and i["invest_accounts"] and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
@@ -3007,7 +3143,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                  "investments" if only else None, "on" if only else None),
             )
         await load_accounts(item_id)  # accounts show up right away; transactions follow in the background
-        asyncio.create_task(run_sync())
+        keep_task(asyncio.create_task(sync_quietly("Sync after connecting a bank")))
         return {"ok": True}
 
     @app.post("/api/plaid/items/{item_id}/remove")
@@ -3048,7 +3184,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def updated(request: Request):
         body = await request.json()
         with db.connect() as conn:
-            conn.execute("UPDATE plaid_items SET status='ok', error_code=NULL WHERE item_id=?",
+            conn.execute("UPDATE plaid_items SET status='ok', error_code=NULL, ends_at=NULL WHERE item_id=?",
                          (body.get("item_id"),))
             if body.get("investments"):  # consent given in Link: start pulling holdings and activity
                 conn.execute("UPDATE plaid_items SET investments='on' WHERE item_id=?", (body.get("item_id"),))
@@ -3062,7 +3198,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         added = count() - before
         log.info("Connection updated: Link reported %s selected account(s); Plaid now shares %s new account(s)",
                  body.get("selected", "?"), added)
-        asyncio.create_task(run_sync())
+        keep_task(asyncio.create_task(sync_quietly("Sync after connecting a bank")))
         return {"ok": True, "added": added}
 
     @app.get("/sw.js")
@@ -3088,7 +3224,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                          "DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth", (endpoint, keys["p256dh"], keys["auth"]))
             # What's already waiting isn't news: only transactions after this are announced.
             conn.execute("INSERT OR IGNORE INTO push_told SELECT id FROM transactions WHERE source='plaid' AND reviewed=0")
-        db.set_kv("push_broken", json.dumps(sorted(i["item_id"] for i in broken_items())))
+        db.set_kv("push_broken", json.dumps(sorted(broken_keys(sign_ins()))))
         return {"ok": True}
 
     @app.post("/api/apns/register")
@@ -3106,7 +3242,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             if new:  # what's already waiting isn't news to a new device
                 conn.execute("INSERT OR IGNORE INTO push_told SELECT id FROM transactions WHERE source='plaid' AND reviewed=0")
         if new:
-            db.set_kv("push_broken", json.dumps(sorted(i["item_id"] for i in broken_items())))
+            db.set_kv("push_broken", json.dumps(sorted(broken_keys(sign_ins()))))
         return {"ok": True, "ready": apns.configured}
 
     @app.post("/api/apns/unregister")
@@ -3149,7 +3285,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         endpoint = str(body.get("endpoint") or body.get("device") or "")
         if db.get_kv("push_clear_others") != "1" or (db.get_kv("push_last_badge") or "0") == "0":
             return {"sent": 0}
-        if inbox_count() + account_issues():
+        if badge_count():
             return {"sent": 0}
         db.set_kv("push_last_badge", "0")
         # Web Push only: the app's devices clear themselves (badge_loop).
@@ -3159,7 +3295,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     @app.post("/api/push/test")
     async def push_test():
-        n = inbox_count() + account_issues()
+        n = badge_count()
         db.set_kv("push_last_badge", str(n))
         sent = await notify({"title": "Notifications are on",
                              "body": f"{n} to review or fix. New transactions will show up here.",

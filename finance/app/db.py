@@ -339,6 +339,7 @@ class Database:
                 ("refund_late", "INTEGER"),  # 1 once it went back to the inbox for a refund that didn't come
                 ("credit_id", "INTEGER"),    # NULL: matched by rule; 0: not a card credit; >0: this credit
                 ("no_average", "INTEGER"),   # 1: left out of averages (a one-time bonus, an odd charge)
+                ("no_transfer", "INTEGER"),  # 1: not a transfer between two of the accounts, whatever it looks like
                 ("earlier", "TEXT"),         # the day its account came back under a new id, until that history is in
             ],
             "pending_gone": [
@@ -346,7 +347,7 @@ class Database:
                 ("refund_id", "TEXT"), ("refund_late", "INTEGER"), ("credit_id", "INTEGER"),
                 ("pending_amount", "REAL"),
                 ("pending", "INTEGER NOT NULL DEFAULT 1"),   # 0: a posted charge, in case it comes again under a new id
-                ("pending_id", "TEXT"), ("posted_at", "TEXT"),
+                ("pending_id", "TEXT"), ("posted_at", "TEXT"), ("no_transfer", "INTEGER"),
             ],
             "loans": [
                 ("original", "REAL"),        # amount borrowed, for the paid-off progress bar
@@ -356,6 +357,7 @@ class Database:
                 ("investments", "TEXT"),     # NULL: not added; 'on'; 'consent' (needs Plaid consent); 'unsupported'
                 ("investments_synced", "TEXT"),  # first full investment history pulled
                 ("webhook", "TEXT"),         # the webhook address Plaid was given for this connection
+                ("ends_at", "TEXT"),         # the day (Pacific) it stops syncing without a new sign-in, once the bank says so
             ],
             "manual_balances": [
                 ("flow", "REAL"),            # money put in (+) or taken out (-) since the previous entry

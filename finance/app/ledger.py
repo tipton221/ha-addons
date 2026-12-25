@@ -286,20 +286,42 @@ def _transfer_like(t) -> bool:
     return t["category"] in TRANSFER_PRIMARY or (t["category_detail"] or "").startswith("LOAN_PAYMENTS_CREDIT_CARD")
 
 
+def undo_card_purchases(conn) -> None:
+    """Pairs from before a card purchase was left out: both sides are on their own again."""
+    ids = [(r["id"], r["transfer_peer"]) for r in conn.execute(
+        "SELECT t.id, t.transfer_peer FROM transactions t JOIN accounts a ON a.account_id = t.account_id "
+        "WHERE t.source='plaid' AND t.transfer_peer IS NOT NULL AND a.type='credit' AND t.amount > 0")]
+    conn.executemany("UPDATE transactions SET transfer_peer=NULL WHERE source='plaid' AND id=?",
+                     [(i,) for pair in ids for i in pair])
+
+
+def set_no_transfer(conn, tid: str, on: bool) -> None:
+    """Say that a transaction isn't a transfer between two of the accounts: it's never paired again, and
+    the one it was paired with is free for its real other side. Off: it's worked out again."""
+    if on:
+        conn.execute("UPDATE transactions SET transfer_peer=NULL WHERE source='plaid' AND (id=? OR transfer_peer=?)", (tid, tid))
+    conn.execute("UPDATE transactions SET no_transfer=? WHERE source='plaid' AND id=?", (1 if on else None, tid))
+    pair_transfers(conn)
+
+
 def pair_transfers(conn) -> int:
     """Link the two sides of a card payment or account to account transfer.
 
     A pair is one posted charge and one posted credit of the same amount, on two different
     checking, card, or investment accounts (at least one of them checking), within a few days, where Plaid
-    calls at least one side a transfer or payment. Returns the number of new pairs.
+    calls at least one side a transfer or payment. On a card that's money coming in to it: money out is a
+    purchase, whatever deposit has the same amount. Returns the number of new pairs.
     """
+    undo_card_purchases(conn)
     # The other side was removed (for example, a pending row replaced when it posted).
     conn.execute("UPDATE transactions SET transfer_peer=NULL WHERE source='plaid' AND transfer_peer IS NOT NULL "
                  "AND transfer_peer NOT IN (SELECT id FROM transactions WHERE source='plaid')")
     rows = [dict(r) for r in conn.execute(
         "SELECT t.id, t.account_id, t.date, t.amount, t.category, t.category_detail, a.type FROM transactions t "
         "JOIN accounts a ON a.account_id = t.account_id WHERE t.source='plaid' AND t.pending=0 "
-        "AND t.transfer_peer IS NULL AND a.type IN ('depository', 'credit', 'investment') AND t.amount != 0 "
+        "AND t.transfer_peer IS NULL AND t.no_transfer IS NULL AND a.type IN ('depository', 'credit', 'investment') "
+        "AND t.amount != 0 AND NOT (a.type = 'credit' AND t.amount > 0) "
+        "AND NOT (t.amount < 0 AND COALESCE(t.bill_id, 0) IN (SELECT id FROM bills WHERE kind='income')) "
         "ORDER BY t.date, t.rowid")]
     credits: dict[int, list[dict]] = {}
     for r in rows:

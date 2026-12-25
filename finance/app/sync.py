@@ -73,7 +73,7 @@ ON CONFLICT(source, id) DO UPDATE SET
 
 
 CARRIED = ("reviewed, note, category_id, name_override, bill_id, tip, refund_due, refund_id, refund_late, "
-           "credit_id, no_average, pending_amount, pending, pending_id, posted_at")
+           "credit_id, no_average, no_transfer, pending_amount, pending, pending_id, posted_at")
 MATCH_DAYS_BEFORE = 3   # a posted charge can be dated this many days before its pending one
 MATCH_DAYS_AFTER = 14   # or this many after
 KEEP_GONE_DAYS = 14     # how long a removed charge waits to be matched
@@ -92,10 +92,11 @@ def _carry(conn, row, posted_id: str, posted_amount: float, old_id: str) -> None
         "category_id = COALESCE(category_id, ?), name_override = COALESCE(name_override, ?), "
         "bill_id = COALESCE(bill_id, ?), tip = COALESCE(tip, ?), refund_due = COALESCE(refund_due, ?), "
         "refund_id = COALESCE(refund_id, ?), refund_late = COALESCE(refund_late, ?), "
-        "credit_id = COALESCE(credit_id, ?), no_average = COALESCE(no_average, ?), pending_amount = ?, "
+        "credit_id = COALESCE(credit_id, ?), no_average = COALESCE(no_average, ?), no_transfer = COALESCE(no_transfer, ?), "
+        "pending_amount = ?, "
         "pending_id = COALESCE(pending_id, ?), posted_at = COALESCE(posted_at, ?) WHERE source='plaid' AND id=?",
         (reviewed, row["note"], row["category_id"], row["name_override"], row["bill_id"], row["tip"], row["refund_due"],
-         row["refund_id"], row["refund_late"], row["credit_id"], row["no_average"],
+         row["refund_id"], row["refund_late"], row["credit_id"], row["no_average"], row["no_transfer"],
          first if abs(first - posted_amount) >= 0.005 else None, old_id if row["pending"] else row["pending_id"],
          datetime.now(timezone.utc).isoformat(timespec="seconds") if row["pending"] else row["posted_at"], posted_id))
     # What names the old charge names the posted one from now on: the charge it's the refund for, what
@@ -632,10 +633,11 @@ async def _sync_one(db: Database, plaid: Plaid, item: dict) -> dict:
                 result["investments"] = {"error": e.error_code}
     except PlaidError as e:
         log.warning("Plaid sync failed for %s: %s", name, e)
-        status = "login_required" if e.error_code in LOGIN_ERRORS else "error"
+        # Only a sign-in the bank asks for is something to do; anything else passes, or shows by how long
+        # ago the last sync was.
         with db.connect() as conn:
-            conn.execute("UPDATE plaid_items SET status=?, error_code=? WHERE item_id=?",
-                         (status, e.error_code, item["item_id"]))
+            conn.execute("UPDATE plaid_items SET status=CASE WHEN ? THEN 'login_required' ELSE status END, error_code=? "
+                         "WHERE item_id=?", (e.error_code in LOGIN_ERRORS, e.error_code, item["item_id"]))
         return {"error": e.error_code}
     return result
 

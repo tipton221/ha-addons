@@ -9,6 +9,7 @@ apple-app-site-association file uses.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -23,6 +24,8 @@ log = logging.getLogger("finance.apns")
 
 HOSTS = {"production": "https://api.push.apple.com", "sandbox": "https://api.sandbox.push.apple.com"}
 TOKEN_SECONDS = 40 * 60    # Apple accepts a token for an hour and wants it reused, not made per push
+RETRY_WAITS = (1, 3)       # seconds before the second and third try of a request that failed
+COLLAPSE = "finance"       # what new purchases share, so that one notification replaces the last
 GONE = {"BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"}
 
 
@@ -49,13 +52,13 @@ class APNs:
 
     @staticmethod
     def payload(message: dict) -> dict:
-        """The same message Web Push gets, in Apple's format. One collapse ID (set in the headers)
-        makes a newer notification replace the last, like the web app's single tag."""
+        """The same message Web Push gets, in Apple's format. New purchases share one thread, and the app
+        clears that one when everything is reviewed; each kind of reminder has its own."""
         quiet = bool(message.get("quiet"))
         aps: dict = {
             "alert": {"title": message.get("title") or "Finance", "body": message.get("body") or ""},
             "badge": int(message.get("badge") or 0),
-            "thread-id": "finance",
+            "thread-id": message["kind"] if message.get("id") else COLLAPSE,
             "interruption-level": "passive" if quiet else "active",
         }
         if not quiet:
@@ -64,10 +67,23 @@ class APNs:
 
     async def send(self, db: Database, message: dict, skip: str = "",
                    client: httpx.AsyncClient | None = None) -> int:
-        """A notification to every registered device (but skip). One collapse ID makes a newer one
-        replace the last. Returns how many Apple accepted."""
+        """A notification to every registered device (but skip). A newer one about purchases replaces the
+        last (one collapse ID); a reminder has an ID of its own and stays until it's opened or cleared.
+        Returns how many Apple accepted."""
         quiet = bool(message.get("quiet"))
-        return await self._post(db, self.payload(message), "alert", "5" if quiet else "10", "finance", skip, client)
+        return await self._post(db, self.payload(message), "alert", "5" if quiet else "10",
+                                message.get("id") or COLLAPSE, skip, client)
+
+    async def settle(self, db: Database, count: int) -> int:
+        """Set the icon badge on every device, and at zero have the app clear what it shows. Returns how
+        many devices took the badge."""
+        if not self.configured:
+            return 0
+        async with httpx.AsyncClient(http2=True, timeout=15) as client:
+            took = await self.badge(db, count, client)
+            if took and count <= 0:
+                await self.refresh(db, {"badge": 0, "clear": True}, client=client)
+        return took
 
     async def badge(self, db: Database, count: int, client: httpx.AsyncClient | None = None) -> int:
         """Set the icon badge on every device, with nothing shown. The system sets it even while
@@ -103,11 +119,8 @@ class APNs:
         try:
             for d in devices:
                 host = HOSTS.get(d["env"], HOSTS["production"])
-                try:
-                    r = await client.post(f"{host}/3/device/{d['token']}", content=body,
-                                          headers={"authorization": f"bearer {self.auth_token()}", **headers})
-                except httpx.HTTPError as e:
-                    log.warning("APNs request failed: %s", e)
+                r = await self._try(client, f"{host}/3/device/{d['token']}", body, headers)
+                if r is None:
                     continue
                 if r.status_code == 200:
                     sent += 1
@@ -125,3 +138,16 @@ class APNs:
             if own:
                 await client.aclose()
         return sent
+
+    async def _try(self, client: httpx.AsyncClient, url: str, body: bytes, headers: dict) -> httpx.Response | None:
+        """One request to Apple, tried again when there's no answer or Apple is busy. None: no answer."""
+        for wait in (*RETRY_WAITS, None):
+            try:
+                r = await client.post(url, content=body, headers={"authorization": f"bearer {self.auth_token()}", **headers})
+            except httpx.HTTPError as e:
+                log.warning("APNs request failed: %r", e)
+                r = None
+            if (r is not None and r.status_code != 429 and r.status_code < 500) or wait is None:
+                return r
+            await asyncio.sleep(wait)
+        return None
