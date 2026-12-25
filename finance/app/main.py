@@ -57,6 +57,8 @@ log = logging.getLogger("finance")
 
 HERE = Path(__file__).parent
 PACIFIC = ZoneInfo("America/Los_Angeles")
+# Charged by itself, or not a purchase: no tip to enter there.
+NO_TIPS = ("Rent", "Utilities", "Insurance", "Loans", "Subscriptions", "Fees", "Income", TRANSFER_CATEGORY)
 BADGE_CHECK_SECONDS = 10  # how often the app badge is compared with the count of things to review
 LATE_AFTER = timedelta(hours=12)   # how long a bank may go without a sync before that's worth telling
 LATE_CHECK_SECONDS = 5 * 60
@@ -1063,6 +1065,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def transaction_detail(request: Request, source: str, tid: str):
         return await answer(request, lambda: transaction_data(source, tid))
 
+    def can_tip(t: dict) -> bool:
+        """Only something bought: not money in, a bill, a transfer, or what is charged by itself."""
+        return (t["amount"] > 0 and not t["bill"] and not t["transfer"]
+                and not any(is_starter(t["category_info"], n) for n in NO_TIPS))
+
     def transaction_data(source: str, tid: str) -> dict:
         t = find_txn(source, tid)
         keys = merchant_keys()
@@ -1076,6 +1083,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "name_is_override": bool(t["name_override"]),
             "tip": t["tip_info"]["amount"] if t["tip_info"] else None,
             "tip_is_manual": bool(t["tip"]),  # 0 means "no tip" and counts as not manual
+            "tips": can_tip(t),  # whether the editor offers one
             "bill": t["bill"]["name"] if t["bill"] else None, "reviewed": bool(t["reviewed"]),
             "bill_id": t["bill"]["id"] if t["bill"] else None, "bill_choice": t["bill_id"],
             "details": transaction_details(t),
@@ -1467,10 +1475,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             elif i["item_id"] in late:
                 trouble = f"Nothing new since {since_text(late[i['item_id']]['since'])}. Finance keeps trying by itself."
             elif i["investments"] == "consent":
-                trouble = "Stopped sharing investments. Allow them below"
+                trouble = "Stopped sharing investments. Allow them again"
             connections.append({
                 "id": i["item_id"], "name": i["institution"] or "Unnamed connection", "ok": ok,
                 "trouble": trouble,  # what's wrong, in words (ok is false only when a sign-in fixes it)
+                "urgent": not ok and not asked[i["item_id"]]["ends"],  # nothing comes in until then
                 "subtitle": " · ".join(parts),
                 "add_investments": ("Allow investments" if i["investments"] == "consent" else "Add investments")
                     if ok and (i["invest_accounts"] or i["investments"] == "consent") and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
@@ -1833,8 +1842,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     {"label": "Bills due before payday", "note": None, "value": minus(cov["due_total"])},
                 ],
                 "left": money(cov["left"]), "ok": bool(cov["ok"]),
-                "footer": f"Non-monthly bills average {money(cov['annual_reserve'])} a month. "
-                          f"All bills together average {money(monthly_total)} a month.",
+                "footer": f"Non-monthly bills average {money(cov['annual_reserve'])} per month. "
+                          f"All bills together average {money(monthly_total)} per month.",
             },
             "transit": {"items": transit, "late": f"{len(late)} with no match after 7 days" if late else None,
                         "total": money(sum(t["amount"] for t in counted)) if counted else None} if transit else None,
@@ -1847,7 +1856,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "paydays": paydays,
             "bills": [bill_json(b, labels, users) for b in bills],
             "income": [bill_json(b, labels, users) for b in income],
-            "income_monthly": f"≈ +{money(monthly_income)} a month" if income else None,
+            "income_monthly": f"≈ +{money(monthly_income)} per month" if income else None,
             "archived": [bill_json(b, labels, users) for b in archived],
             "accounts": [{"id": a["account_id"], "label": a["label"], "visibility": a["visibility"]}
                          for a in accts if a.get("type") in ("credit", "depository")],
@@ -2649,7 +2658,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "hidden": [one(c) for c in items if c["hidden"]],
             "soon": credits_soon_json(items),
             # What the shown credits are worth a month, for the Bills tab's Card credits card.
-            "monthly": (f"≈ {money(sum(c['amount'] / card_credits.PERIOD_MONTHS.get(c['period'], 1) for c in shown))} a month"
+            "monthly": (f"≈ {money(sum(c['amount'] / card_credits.PERIOD_MONTHS.get(c['period'], 1) for c in shown))} per month"
                         if (shown := [c for c in items if not c["hidden"] and not c["varies"]]) else None),
         }
 

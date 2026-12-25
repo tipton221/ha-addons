@@ -124,6 +124,17 @@ def test_what_is_taken_off_has_one_minus_at_most(site):
                       "Bills due before payday": "$0.00"}
 
 
+def test_a_tip_is_offered_only_on_something_bought(site):
+    database, c = site([t("eat", 40, "Noodle House", day(1), category="FOOD_AND_DRINK"), t("tv", 11, "Stream Plus", day(1)),
+                        t("in", -40, "Someone", day(1), "chk", "INCOME"), t("rent", 900, "Maple Rent", day(1), "chk"),
+                        t("move", 25, "Card Payment", day(1), "chk", "TRANSFER_OUT")])
+    cats = {x["name"]: x["id"] for x in c.get("/api/categories").json()["categories"]}
+    c.post("/api/transactions/plaid/tv", json={"category_id": cats["Subscriptions"]})
+    c.post("/api/bills", json={"name": "Rent", "amount": "900", "cadence": "monthly", "match": "maple rent"})
+    assert {x: c.get(f"/api/transactions/plaid/{x}").json()["tips"] for x in ("eat", "tv", "in", "rent", "move")} == {
+        "eat": True, "tv": False, "in": False, "rent": False, "move": False}
+
+
 def credit(database, **values):
     with database.connect() as conn:
         conn.execute(f"INSERT INTO credits ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})", tuple(values.values()))
@@ -228,7 +239,10 @@ def test_the_inbox_says_what_is_wrong_with_a_bank(site, monkeypatch):
     assert [(n["text"].split(" since ")[0].split(" on ")[0], n["urgent"]) for n in notices] == [
         ("Bank One stopped syncing", True), ("Bank Two stops syncing", False),
         ("Bank Three stopped sharing investments", False), ("Nothing new from Bank Four", False)]
-    three = next(x for x in c.get("/api/accounts").json()["connections"] if x["id"] == "3")
+    banks = {x["id"]: x for x in c.get("/api/accounts").json()["connections"]}
+    assert {k: (v["ok"], v["urgent"]) for k, v in banks.items() if k != "i1"} == {
+        "1": (False, True), "2": (False, False), "3": (True, False), "4": (True, False)}
+    three = banks["3"]
     assert three["ok"] and three["trouble"].startswith("Stopped sharing investments") and three["add_investments"] == "Allow investments"
 
 
