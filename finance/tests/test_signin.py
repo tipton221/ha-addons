@@ -131,3 +131,13 @@ def test_only_that_passkey_on_this_site_signs_in(device):
     assert c.get("/api/inbox").status_code == 401
     # Without Cloudflare's login, not even the sign-in page.
     assert device(access=None).get("/login").status_code == 403 and device(access="not-a-token").get("/login").status_code == 403
+
+
+def test_a_question_for_signing_in_adds_no_passkey(device):
+    """Without a passkey anyone may ask to sign in: the answer to that isn't the setup code."""
+    c, phone = device(), Phone()
+    options = c.post("/api/register/options", json={"code": CODE}).json()
+    asked = c.post("/api/auth/options").json()  # takes the other one's place in the cookie
+    r = c.post("/api/register/verify", json={"credential": phone.create({**options, "challenge": asked["challenge"]}), "label": "Phone"})
+    assert r.status_code == 400 and c.get("/api/inbox").status_code == 401
+    assert set_up(c, phone).status_code == 200  # with the code it still works

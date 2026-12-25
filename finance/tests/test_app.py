@@ -480,7 +480,7 @@ def test_new_columns_added_to_old_database(tmp_path):
     path = tmp_path / "f.db"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE transactions (source TEXT, id TEXT, account_id TEXT, date TEXT, name TEXT, amount REAL, "
-                 "PRIMARY KEY (source, id))")
+                 "pending INTEGER NOT NULL DEFAULT 0, reviewed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source, id))")
     conn.commit()
     conn.close()
     db = Database(path)

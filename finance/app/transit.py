@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from .bills import normalize
 from .db import Database
-from .ledger import _default_category, merchant_key
+from .ledger import _default_category, merchant_key, starter_ids
 
 WAIT_DAYS = 7      # adjust balances this long while the other side hasn't posted
 REVIEW_DAYS = 30   # after that, list it as unmatched (no adjustment) this long, unless dismissed
@@ -32,7 +32,22 @@ def _cents(v: float) -> int:
     return round(v * 100)
 
 
+_found: dict = {}
+
+
 def in_transit(db: Database, today: date) -> dict:
+    """Open in-transit items and the balance adjustments they imply, worked out once until something in
+    the database or the day changes: one screen asks for it several times over."""
+    key = (str(db.path), db.version(), today)
+    found = _found.get(key)
+    if found is None:
+        found = _in_transit(db, today)
+        _found.clear()
+        _found[key] = found
+    return {**found, "items": [dict(i) for i in found["items"]], "nw": dict(found["nw"])}
+
+
+def _in_transit(db: Database, today: date) -> dict:
     """Open in-transit items and the balance adjustments they imply.
 
     Returns {"items": [...], "nw": {account_id: signed change}, "cash": change, "cards": change}.
@@ -52,10 +67,10 @@ def in_transit(db: Database, today: date) -> dict:
             "JOIN transactions p ON p.source='plaid' AND p.id = t.transfer_peer "
             "WHERE t.source='plaid' AND p.account_id != t.account_id")]
         choices = {r["txn_id"]: r["account_id"] for r in conn.execute("SELECT txn_id, account_id FROM transit_choices")}
-        cats = {r["id"]: dict(r) for r in conn.execute("SELECT id, name, kind FROM categories")}
+        cats = {r["id"]: dict(r) for r in conn.execute("SELECT id, name, kind, starter FROM categories")}
         rule_cats = {r["merchant_key"]: r["category_id"] for r in conn.execute(
             "SELECT merchant_key, category_id FROM merchant_rules WHERE category_id IS NOT NULL")}
-    by_name = {c["name"]: cid for cid, c in cats.items()}
+    by_name = starter_ids(cats.values())
 
     def is_transfer(r: dict) -> bool:
         """In a category that counts as a transfer (Transfers and payments), as the lists show it."""

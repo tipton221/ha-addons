@@ -376,6 +376,7 @@ class Database:
             ],
             "categories": [
                 ("kind", "TEXT"),            # spending, income, saving, debt, or transfer (see insights.py)
+                ("starter", "TEXT"),         # the starter category it is, whatever it's called now (ledger.py)
             ],
             "bills": [
                 ("color", "TEXT NOT NULL DEFAULT 'purple'"), ("varies", "INTEGER NOT NULL DEFAULT 0"),
@@ -408,6 +409,10 @@ class Database:
         conn.execute("UPDATE categories SET kind = CASE name WHEN 'Income' THEN 'income' "
                      "WHEN 'Transfers and payments' THEN 'transfer' WHEN 'Loans' THEN 'debt' "
                      "ELSE 'spending' END WHERE kind IS NULL")
+        # The few rows that are asked for all the time: to review, pending, and with another side.
+        conn.execute("CREATE INDEX IF NOT EXISTS transactions_review ON transactions (source, date DESC) WHERE reviewed = 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS transactions_pending ON transactions (source, date DESC) WHERE pending = 1")
+        conn.execute("CREATE INDEX IF NOT EXISTS transactions_peer ON transactions (transfer_peer) WHERE transfer_peer IS NOT NULL")
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:

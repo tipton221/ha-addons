@@ -101,7 +101,9 @@ def _carry(conn, row, posted_id: str, posted_amount: float, old_id: str) -> None
          datetime.now(timezone.utc).isoformat(timespec="seconds") if row["pending"] else row["posted_at"], posted_id))
     # What names the old charge names the posted one from now on: the charge it's the refund for, what
     # was said about a payment in transit, and the year an IRA transfer counts for.
-    conn.execute("UPDATE transactions SET refund_id=? WHERE source='plaid' AND refund_id=?", (posted_id, old_id))
+    conn.execute("UPDATE transactions SET refund_id=trim(replace(' ' || refund_id || ' ', ' ' || ? || ' ', ' ' || ? || ' ')) "
+                 "WHERE source='plaid' AND refund_id IS NOT NULL AND instr(' ' || refund_id || ' ', ' ' || ? || ' ')",
+                 (old_id, posted_id, old_id))
     conn.execute("UPDATE OR IGNORE transit_choices SET txn_id=? WHERE txn_id=?", (posted_id, old_id))
     conn.execute("UPDATE OR IGNORE contribution_years SET id=? WHERE id=?", (f"bill:{posted_id}", f"bill:{old_id}"))
     _carry_rule(conn, row, posted_id)

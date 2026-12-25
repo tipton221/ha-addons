@@ -52,6 +52,9 @@ ask() {  # ask VAR option_key "Prompt" [secret]
   [ "$v" = "-" ] && v=""  # a single dash clears a saved value
   printf -v "$1" '%s' "$v"
 }
+has_passkey() { python3 -c 'import sqlite3,sys
+conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+sys.exit(0 if conn.execute("SELECT COUNT(*) FROM passkeys").fetchone()[0] else 1)' "$BASE/data/finance.db" 2>/dev/null; }
 write_options=yes
 if [ -f "$OPTIONS" ]; then
   read -rp "Options already saved. Change any of them? [y/N] " a
@@ -64,7 +67,13 @@ if [ "$write_options" = yes ]; then
   ask TEAM cf_access_team_domain "Cloudflare Access team domain (optional)"
   ask AUD cf_access_aud "Cloudflare Access application audience tag (optional)"
   while :; do
-    ask SETUP setup_code "Setup code for adding the first passkey (at least 12 characters)" secret
+    # Only the first passkey needs it. Once there is one, the code can stay cleared.
+    if has_passkey; then
+      ask SETUP setup_code "Setup code (not needed: a passkey is saved)" secret
+      [ -z "$SETUP" ] && break
+    else
+      ask SETUP setup_code "Setup code for adding the first passkey (at least 12 characters)" secret
+    fi
     [ ${#SETUP} -ge 12 ] && break
     echo "That's ${#SETUP} characters; the app needs at least 12."
   done

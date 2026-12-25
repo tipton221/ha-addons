@@ -44,7 +44,8 @@ from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence,
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations, unusual,
                        spending_rows, add_up)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve, set_no_transfer,
-                     seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
+                     seed_categories, set_merchant_rule, valid_color, is_starter, mark_starters, move_nameless_rule,
+                     TRANSFER_CATEGORY)
 from . import ask as plain_search, credits as card_credits, reviews as month_reviews
 from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
@@ -105,12 +106,18 @@ def ending_day(message: dict) -> str:
 
 
 def shortdate(d: str | None, today: datetime | None = None) -> str:
-    """'Nov 12' for dates in the current year, 'Nov 12, 2024' otherwise."""
+    """'Nov 12' for dates in the current year or within a week, 'Nov 12, 2024' otherwise."""
     if not d:
         return ""
     dt = datetime.fromisoformat(d)
-    year = (today or datetime.now(PACIFIC)).year
-    return dt.strftime("%b %-d") if dt.year == year else dt.strftime("%b %-d, %Y")
+    now = (today or datetime.now(PACIFIC)).date()
+    near = dt.year == now.year or abs((dt.date() - now).days) < 7
+    return dt.strftime("%b %-d") if near else dt.strftime("%b %-d, %Y")
+
+
+def plain(text: str) -> str:
+    """Text for searching: lowercase, without punctuation, so "trader joes" finds "Trader Joe's"."""
+    return " ".join(re.sub(r"[^\w\s]|_", " ", re.sub("['\u2018\u2019\u02bc`\u00b4]", "", text.lower())).split())
 
 
 def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
@@ -130,6 +137,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     seed_categories(db)
     with db.connect() as conn:
+        mark_starters(conn)
+        move_nameless_rule(conn)
         drop_unsynced_pending(conn)  # left by a bank removed before this was done along with it
         pair_transfers(conn)  # existing history, and after upgrading
 
@@ -339,6 +348,32 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "WHERE status != 'login_required' ORDER BY institution")]
         return [{**i, "since": moment(i["at"])} for i in items if now - moment(i["at"]) >= LATE_AFTER]
 
+    def need_consent() -> list[dict]:
+        """Banks that want his permission (again) before they share investments."""
+        with db.connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT item_id, institution FROM plaid_items WHERE investments='consent' ORDER BY institution")]
+
+    def bank_notices() -> list[dict]:
+        """What's wrong with the banks, for the top of the Inbox: which one, and what to do about it. urgent:
+        nothing comes in from it until that's done."""
+        def names(items: list[dict]) -> str:
+            found = [i["institution"] or "A bank" for i in items]
+            return found[0] if len(found) == 1 else ", ".join(found[:-1]) + " and " + found[-1]
+        out, asked = [], sign_ins()
+        if stopped := [i for i in asked if not i["ends"]]:
+            out.append({"text": f"{names(stopped)} stopped syncing", "detail": "Sign in again in Settings", "urgent": True})
+        for i in (i for i in asked if i["ends"]):
+            out.append({"text": f"{names([i])} stops syncing on {i['ends']}", "detail": "Sign in before then, in Settings",
+                        "urgent": False})
+        waiting = {i["item_id"] for i in asked}
+        if ask := [i for i in need_consent() if i["item_id"] not in waiting]:
+            out.append({"text": f"{names(ask)} stopped sharing investments", "detail": "Allow investments in Settings", "urgent": False})
+        if late := [i for i in late_syncs() if i["item_id"] not in waiting]:
+            out.append({"text": f"Nothing new from {names(late)} since {since_text(min(i['since'] for i in late))}",
+                        "detail": "Finance keeps trying by itself", "urgent": False})
+        return out
+
     def since_text(at: datetime) -> str:
         return at.strftime("%b %-d, %-I:%M %p")
 
@@ -536,8 +571,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     def money(value, currency="USD"):
         if value is None:
             return ""
-        sign = "-" if value < 0 else ""
-        return f"{sign}${abs(value):,.2f}"
+        value = round(value, 2)
+        return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+    def minus(value: float) -> str:
+        """An amount that is taken off: "-$25.00", and not "--$25.00" or "-$0.00"."""
+        return money(0 - value)
 
     def local_time(iso: str | None) -> str:
         if not iso:
@@ -661,7 +700,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 raise HTTPException(403, "Setup code is wrong or setup is closed")
         options, challenge = passkeys.registration_options()
         resp = Response(options, media_type="application/json")
-        set_cookie(resp, CHALLENGE_COOKIE, challenges.issue(challenge), 300)
+        set_cookie(resp, CHALLENGE_COOKIE, challenges.issue(challenge, "register"), 300)
         return resp
 
     @app.post("/api/register/verify")
@@ -670,7 +709,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         signed_in = sessions.valid(request.cookies.get(SESSION_COOKIE))
         if not signed_in and passkeys.count() > 0:
             raise HTTPException(403, "Setup is closed")
-        challenge = challenges.take(request.cookies.get(CHALLENGE_COOKIE))
+        # Only one given out for this, which took the setup code or a signed-in device.
+        challenge = challenges.take(request.cookies.get(CHALLENGE_COOKIE), "register")
         if challenge is None:
             raise HTTPException(400, "Challenge expired; try again")
         try:
@@ -686,13 +726,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def auth_options():
         options, challenge = passkeys.authentication_options()
         resp = Response(options, media_type="application/json")
-        set_cookie(resp, CHALLENGE_COOKIE, challenges.issue(challenge), 300)
+        set_cookie(resp, CHALLENGE_COOKIE, challenges.issue(challenge, "sign in"), 300)
         return resp
 
     @app.post("/api/auth/verify")
     async def auth_verify(request: Request):
         body = await request.json()
-        challenge = challenges.take(request.cookies.get(CHALLENGE_COOKIE))
+        challenge = challenges.take(request.cookies.get(CHALLENGE_COOKIE), "sign in")
         if challenge is None:
             raise HTTPException(400, "Challenge expired; try again")
         try:
@@ -918,6 +958,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                             if waiting else None),
             },
             "attention": c["attention"], "attention_names": c["attention_names"],  # which banks stopped syncing
+            "notices": bank_notices(),  # the same and the rest, in words
             "badges": {"inbox": inbox_count(), "accounts": account_issues()},  # the tab badges
             "synced_at": datetime.fromisoformat(synced).timestamp() if synced else None,
             "to_review": [txn_json(t, dated=True) for t in c["inbox"]],
@@ -926,7 +967,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "count": len(up), "next": (f"Next {shortdate(up[-1]['next_due'].isoformat())} · "
                                            f"{'≈ ' if up[-1].get('varies') else ''}{money(up[-1]['amount'])} · {up[-1]['name']}"),
                 "late": late_text(up[-1]),  # when that date went by without the charge
-                "out": f"-{money(c['upcoming_out'])}", "in": f"+{money(c['upcoming_in'])}" if c["upcoming_in"] else None,
+                "out": minus(c["upcoming_out"]), "in": f"+{money(c['upcoming_in'])}" if c["upcoming_in"] else None,
             } if up else None,
             "accounts": [{"id": a["account_id"], "name": a["pill"], "label": a["label"], "visibility": a["visibility"],
                           "type": a.get("type") or ""}
@@ -942,11 +983,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         dismissed, newest first. Ones back in To review (a much larger amount) are listed there."""
         since = max((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds"),
                     db.get_kv("posted_seen_at") or "")
-        return resolve(db, list_transactions(db, where="t.posted_at > ? AND t.reviewed = 1", params=(since,), limit=50))
+        seen = listed(db, "posted_seen")
+        return resolve(db, [t for t in list_transactions(db, where="t.posted_at > ? AND t.reviewed = 1", params=(since,), limit=0)
+                            if t["id"] not in seen][:50])
 
     @app.post("/api/posted/seen")
-    async def posted_seen():
-        """The Inbox's Just posted list was dismissed."""
+    async def posted_seen(request: Request):
+        """The Inbox's Just posted list was dismissed: the ones the app was showing (ids), or, from an app
+        before 1.2, everything so far."""
+        body = await request.body()
+        ids = (json.loads(body) if body else {}).get("ids")
+        if ids is not None:
+            keep_list(db, "posted_seen", {t["id"] for t in list_transactions(
+                db, where="t.posted_at > ?", params=((datetime.now(timezone.utc) - timedelta(days=8)).isoformat(timespec="seconds"),),
+                limit=0)} & (listed(db, "posted_seen") | {str(i) for i in ids}))
+            return {"ok": True}
         db.set_kv("posted_seen_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         return {"ok": True}
 
@@ -1415,12 +1466,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 trouble = f"Sign in by {ends}, or it stops syncing" if ends else "Stopped syncing. Sign in again"
             elif i["item_id"] in late:
                 trouble = f"Nothing new since {since_text(late[i['item_id']]['since'])}. Finance keeps trying by itself."
+            elif i["investments"] == "consent":
+                trouble = "Stopped sharing investments. Allow them below"
             connections.append({
                 "id": i["item_id"], "name": i["institution"] or "Unnamed connection", "ok": ok,
                 "trouble": trouble,  # what's wrong, in words (ok is false only when a sign-in fixes it)
                 "subtitle": " · ".join(parts),
                 "add_investments": ("Allow investments" if i["investments"] == "consent" else "Add investments")
-                    if ok and i["invest_accounts"] and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
+                    if ok and (i["invest_accounts"] or i["investments"] == "consent") and i["investments"] not in ("on", "unsupported") and i["products"] != "investments" else None,
             })
         u = server_update()
         version = None
@@ -1525,6 +1578,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         try:
             with db.connect() as conn:
                 if body.get("id"):
+                    mark_starters(conn)  # a new name doesn't change which one it is
                     conn.execute("UPDATE categories SET name=?, color=?, kind=? WHERE id=?",
                                  (name, color, kind, int(body["id"])))
                     new_id = int(body["id"])
@@ -1553,8 +1607,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         body = await request.json()
         ids = [str(i) for i in body.get("ids", [])][:1000]
         with db.connect() as conn:
-            conn.executemany("UPDATE transactions SET reviewed=1 WHERE source='plaid' AND (id=? OR transfer_peer=?)",
-                             [(i, i) for i in ids])
+            for column in ("id", "transfer_peer"):  # the other side of a transfer, too
+                conn.executemany(f"UPDATE transactions SET reviewed=1 WHERE source='plaid' AND reviewed=0 AND {column}=?",
+                                 [(i,) for i in ids])
         return {"ok": True, "count": len(ids)}
 
     # ---------- bills ----------
@@ -1614,7 +1669,20 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             conn.execute("UPDATE bills SET amount=?, price_ignored=NULL WHERE id=?", (new, bill_id))
         return {"ok": True}
 
-    def bill_json(b: dict, labels: dict[str, dict]) -> dict:
+    def bill_users() -> dict[int, list[str]]:
+        """Bill id to what counts its payments: loans, and IRAs whose contributions they are."""
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT l.bill_id AS bill, COALESCE(a.display_name, a.name) AS name FROM loans l "
+                "JOIN accounts a ON a.account_id = l.account_id WHERE l.bill_id IS NOT NULL "
+                "UNION SELECT contribution_bill, COALESCE(display_name, name) FROM accounts WHERE contribution_bill IS NOT NULL "
+                "ORDER BY name").fetchall()
+        out: dict[int, list[str]] = {}
+        for r in rows:
+            out.setdefault(r["bill"], []).append(r["name"])
+        return out
+
+    def bill_json(b: dict, labels: dict[str, dict], users: dict[int, list[str]]) -> dict:
         """One bill or income, with the line the page shows under its name and the form's values."""
         income = b["kind"] == "income"
         cadence = cadence_text(b["cadence"])
@@ -1660,6 +1728,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "inactive": not ((b["active"] or income) and not b.get("stale") and not b["archived_on"]),
             "price_change": price_change_json(b),
             "archived": bool(b["archived_on"]),
+            "used_by": users.get(b["id"], []),  # what stops counting payments when it's deleted
             "form": {  # what the editor starts with
                 "kind": b["kind"], "name": b["name"], "amount": round(b["amount"] or 0, 2), "cadence": choice,
                 "every": every or None, "days": pay_days(b["cadence"]), "due_day": b.get("due_day"), "match": b.get("match") or "",
@@ -1685,7 +1754,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         income = [b for b in everything if b["kind"] == "income"]
         cov = coverage(db, schedule(), today_)
         accts = plaid_accounts()
-        labels = {a["account_id"]: a for a in accts}
+        labels, users = {a["account_id"]: a for a in accts}, bill_users()
         ids = [i["id"] for i in cov["transit"]]
         txns = {t["id"]: t for t in resolve(db, list_transactions(
             db, where=f"t.id IN ({','.join('?' * len(ids))})", params=tuple(ids), limit=0))} if ids else {}
@@ -1751,7 +1820,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                            if step_months(b["cadence"]) > 1))},
             # Every bill and income by its next date, with the totals of those next payments (as the Inbox had).
             "scheduled": {"ids": [b["id"] for b in sorted(upcoming, key=lambda b: b["next_due"]) if b.get("next_due")],
-                          "count": len(upcoming), "out": f"-{money(going_out)}",
+                          "count": len(upcoming), "out": minus(going_out),
                           "in": f"+{money(coming_in)}" if coming_in else None},
             "coverage": {
                 "title": left_label(cov).replace("Left", "Coverage", 1), "note": payday_note(cov),
@@ -1759,9 +1828,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     {"label": "Cash", "note": f"incl. {money(cov['transit_cash'])} in transit" if cov.get("transit_cash") else None,
                      "value": money(cov["cash"])},
                     {"label": "Card balances", "note": f"incl. {money(cov['transit_cards'])} in transit" if cov.get("transit_cards") else None,
-                     "value": f"-{money(cov['cards'])}"},
-                    {"label": "Pending card charges", "note": None, "value": f"-{money(cov['pending'])}"},
-                    {"label": "Bills due before payday", "note": None, "value": f"-{money(cov['due_total'])}"},
+                     "value": minus(cov["cards"])},
+                    {"label": "Pending card charges", "note": None, "value": minus(cov["pending"])},
+                    {"label": "Bills due before payday", "note": None, "value": minus(cov["due_total"])},
                 ],
                 "left": money(cov["left"]), "ok": bool(cov["ok"]),
                 "footer": f"Non-monthly bills average {money(cov['annual_reserve'])} a month. "
@@ -1776,10 +1845,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                "amount": f"{'≈ ' if b.get('varies') else ''}{money(b['amount'])}"} for b in cov["due"]]}
                    if cov["due"] else None,
             "paydays": paydays,
-            "bills": [bill_json(b, labels) for b in bills],
-            "income": [bill_json(b, labels) for b in income],
+            "bills": [bill_json(b, labels, users) for b in bills],
+            "income": [bill_json(b, labels, users) for b in income],
             "income_monthly": f"≈ +{money(monthly_income)} a month" if income else None,
-            "archived": [bill_json(b, labels) for b in archived],
+            "archived": [bill_json(b, labels, users) for b in archived],
             "accounts": [{"id": a["account_id"], "label": a["label"], "visibility": a["visibility"]}
                          for a in accts if a.get("type") in ("credit", "depository")],
             "colors": [{"name": c, "hex": HEX_COLORS[c]} for c in COLORS],
@@ -1897,6 +1966,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             conn.execute("DELETE FROM bills WHERE id=?", (bill_id,))
             conn.execute("UPDATE transactions SET bill_id=NULL WHERE bill_id=?", (bill_id,))
             conn.execute("UPDATE credits SET bill_id=NULL WHERE bill_id=?", (bill_id,))
+            conn.execute("UPDATE loans SET bill_id=NULL WHERE bill_id=?", (bill_id,))
+            conn.execute("UPDATE accounts SET contribution_bill=NULL WHERE contribution_bill=?", (bill_id,))
         return {"ok": True, "credit": took}
 
     def credit_takeover(bill_id: int) -> str | None:
@@ -2035,11 +2106,12 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     continue
                 rows = [t for t in rows if sign * (abs(t["amount"]) - bound) >= 0]
         if q.get("q"):
-            needles = [n.strip() for n in q["q"].lower().split("|") if n.strip()]  # "uber | lyft": either one
+            needles = [(n.strip(), plain(n)) for n in q["q"].lower().split("|") if n.strip()]  # "uber | lyft": either one
             def has(t):
                 text = " ".join([t["display_name"], t["name"] or "", t["merchant"] or "", t["note"] or "",
                                  t["bill"]["name"] if t["bill"] else ""]).lower()
-                return any(n in text for n in needles)
+                bare = plain(text)
+                return any(n in text or (p and p in bare) for n, p in needles)
             rows = [t for t in rows if has(t)] if needles else rows
         cats = q.get("category") or []
         if isinstance(cats, str):
@@ -2086,7 +2158,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"months": months, "years": years}
 
     def is_transfer(t: dict) -> bool:
-        return bool(t.get("transfer")) or (t["category_info"] or {}).get("name") == TRANSFER_CATEGORY
+        return bool(t.get("transfer")) or is_starter(t["category_info"], TRANSFER_CATEGORY)
 
     SORTS = {"date": "Newest first", "oldest": "Oldest first", "name": "Merchant, A to Z",
              "largest": "Largest amount", "smallest": "Smallest amount"}
@@ -2096,13 +2168,16 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         q = search_query(request)
         sort = q.pop("sort", "date")
         sort = sort if sort in SORTS else "date"
-        rows = search(q) if q else resolve(db, list_transactions(db, limit=100))
+        # Without a search, the latest 100; another order needs all of them first, and then its first 100.
+        rows = search(q) if q else resolve(db, list_transactions(db, limit=100)) if sort == "date" else history()
         if sort == "oldest":
             rows.reverse()
         elif sort == "name":
             rows.sort(key=lambda t: (t["display_name"].casefold(), t["date"]))
         elif sort in ("largest", "smallest"):
             rows.sort(key=lambda t: abs(t["amount"]), reverse=sort == "largest")
+        if not q:
+            rows = rows[:100]
         more = len(rows) > 1000
         # Totals leave out money moving between your own accounts, unless you searched by category
         # or asked for transfers.
@@ -2134,7 +2209,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         excluded = c["excluded"]
         return {
             "searched": c["searched"],
-            "title": (f"{c['count']} result{'' if c['count'] == 1 else 's'}" if c["searched"] else "Latest transactions"),
+            "title": (f"{c['count']} result{'' if c['count'] == 1 else 's'}" if c["searched"] else
+                      {"date": "Latest", "oldest": "Oldest", "largest": "Largest", "smallest": "Smallest"}.get(c["sort"], "First")
+                      + " transactions"),
             "sums": (f"out {money(c['total_out'])} · in {money(c['total_in'])}"
                      + (f" · not counting {excluded} transfer{'' if excluded == 1 else 's'}" if excluded else ""))
                     if c["searched"] else None,
@@ -3101,7 +3178,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     def require_plaid() -> Plaid:
         if plaid is None:
-            raise HTTPException(400, "Plaid client ID and secret are not set in the add-on options")
+            raise HTTPException(400, "Plaid client ID and secret are not set in the server's options")
         return plaid
 
     @app.post("/api/plaid/link-token")
