@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,8 +10,10 @@ from test_app import H, client_with, make_settings, page, seed  # first: it puts
 
 from app import sync
 from app.db import Database
+from app.insights import account_series
 from app.ledger import list_transactions, resolve
 from app.main import create_app
+from app.plaid import PlaidError
 from app.push import after_sync_message
 from app.refunds import check_refunds
 from app.sync import PACIFIC, sync_all
@@ -292,3 +295,265 @@ def test_removing_a_bank_takes_its_pending_charges_along(tmp_path, monkeypatch):
         assert c.post("/api/plaid/items/i1/remove").status_code == 200
         assert set(rows(db)) == {"a2", "b2", "c1", "c2"} and left() == "$2,750.00"  # only the other bank's is left
         assert rows(db, "date", "pending_gone") == {}
+
+
+class Again(Bank):
+    """A bank with its own books. Every connection to it gets ids of its own (card-1, then card-2) and
+    all of it once: nothing the first time it's asked, then the last month, then up to two years."""
+
+    def __init__(self, *accounts):
+        super().__init__(*accounts)
+        self.books, self.sent, self.dropped, self.n = [], {}, [], 0
+        self.down = 0   # how many requests for the accounts fail
+
+    async def exchange(self, public_token):
+        self.n += 1
+        return f"tok{self.n}", f"item{self.n}"
+
+    async def accounts(self, token):
+        if self.down:
+            self.down -= 1
+            raise httpx.ReadTimeout("slow")
+        return [{**a, "account_id": f"{a['account_id']}-{token[3:]}"} for a in self.listed]
+
+    async def transactions_sync(self, token, cursor):
+        sent, asked = self.sent.setdefault(token, set()), int(cursor or 0)
+        reach = (-1, 30, 730)[min(asked, 2)]
+        new = [t for t in self.books if t["transaction_id"] not in sent
+               and t["date"] >= day(reach) and t["account_id"] in {a["account_id"] for a in self.listed}]
+        sent |= {t["transaction_id"] for t in new}
+        ids = ({**t, "transaction_id": f"{t['transaction_id']}-{token[3:]}", "account_id": f"{t['account_id']}-{token[3:]}"}
+               for t in new)
+        status = ("NOT_READY", "INITIAL_UPDATE_COMPLETE", LOADED)[min(asked, 2)]
+        return {**page(added=ids, cursor=str(asked + 1)), "transactions_update_status": status}
+
+    async def investments_holdings(self, token):
+        raise PlaidError(400, {"error_code": "ADDITIONAL_CONSENT_REQUIRED"})
+
+    async def remove_item(self, token):
+        self.dropped.append(token)
+
+
+@pytest.fixture
+def again(tmp_path, monkeypatch):
+    """(client, db, bank): nothing connected yet. connect(c) connects the bank, as Plaid's page does."""
+    db, bank = Database(tmp_path / "finance.db"), Again(acct(), acct("chk", "Checking", "depository", 900.0, "2002"))
+    seed(db, [])
+    with db.connect() as conn:
+        conn.execute("DELETE FROM plaid_items")
+    with app_with(tmp_path, monkeypatch, bank) as c:
+        yield c, db, bank
+
+
+def connect(c, syncs=2, **more):
+    """Connecting starts a sync by itself, before these."""
+    r = c.post("/api/plaid/exchange", json={"public_token": "p", "institution": {"institution_id": "ins_1", "name": "Acme"}, **more})
+    assert r.status_code == 200, r.text
+    for _ in range(syncs):
+        assert c.post("/api/sync").status_code == 200
+
+
+def test_a_bank_connected_again_picks_up_its_history(again):
+    c, db, bank = again
+    bank.books = [buy("t1", 12, ago=20), buy("t2", 30, "Tool Shed", ago=21), buy("t3", 12, ago=22),
+                  buy("t4", 45, ago=100), buy("t5", 5, "Zip Fuel", ago=300)]
+    connect(c)
+    seen = {"display_name": "Everyday", "short_name": "Ev", "visibility": "less", "in_net_worth": 0}
+    with db.connect() as conn:  # and one from longer ago than Plaid sends
+        conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount, reviewed) "
+                     "VALUES ('plaid', 't0-1', 'card-1', ?, 'CORNER CAFE', 12, 1)", (day(900),))
+        conn.execute("UPDATE accounts SET display_name=:display_name, short_name=:short_name, visibility=:visibility, "
+                     "in_net_worth=:in_net_worth WHERE account_id='card-1'", seen)
+        conn.execute("UPDATE balance_history SET day=?, current_balance=333", (day(20),))
+        conn.execute("INSERT INTO credits (name, account_id, amount) VALUES ('Dining', 'card-1', 10)")
+        conn.execute("INSERT INTO bills (name, match, amount, account_id) VALUES ('Gym', 'gym', 40, 'card-1')")
+        conn.execute("INSERT INTO transit_choices VALUES ('t2-1', 'card-1')")
+    edit(db, "t1-1", note="with Sam", reviewed=0)
+    edit(db, "t2-1", name_override="Hinges", category_id=3, reviewed=1)
+    edit(db, "t4-1", refund_due=day(-9), reviewed=0)
+    news(db)
+    assert c.post("/api/plaid/items/item1/remove").status_code == 200
+
+    # Two weeks later, with purchases made meanwhile. First only the last month comes.
+    bank.books += [buy("g1", 12, ago=12), buy("g2", 8, ago=2)]
+    connect(c, syncs=0)
+    assert len(rows(db)) == 6 and set(rows(db, "account_id").values()) == {"card-2"}  # there while it loads
+    c.post("/api/sync")
+    assert set(rows(db)) == {"t0-1", "t1-2", "t2-2", "t3-2", "t4-1", "t5-1", "g1-2", "g2-2"}
+    c.post("/api/sync")
+    waiting = {"t1-2", "t4-2", "g1-2", "g2-2"}  # what still waited, and what was bought meanwhile
+    assert rows(db) == {t: int(t not in waiting) for t in ("t0-1", "t1-2", "t2-2", "t3-2", "t4-2", "t5-2", "g1-2", "g2-2")}
+    assert rows(db, "note")["t1-2"] == "with Sam" and rows(db, "note")["t3-2"] is None
+    assert rows(db, "name_override, category_id")["t2-2"] == ("Hinges", 3) and rows(db, "refund_due")["t4-2"] == day(-9)
+    assert news(db) == {"g1-2", "g2-2"}  # the others were told
+    assert rows(db, "earlier")["t0-1"] and set(rows(db, "earlier").values()) == {day(0), None}  # it may still be sent
+    edit(db, "t0-1", earlier=day(3))
+    c.post("/api/sync")
+    assert rows(db, "earlier") == dict.fromkeys(rows(db))
+
+    # The accounts carry on: their settings, their balances, and what names them.
+    accounts = rows(db, "item_id, current_balance, display_name, short_name, visibility, in_net_worth", "accounts", "account_id")
+    assert accounts == {"card-2": ("item2", 100, *seen.values()), "chk-2": ("item2", 900, None, None, "everyday", 1)}
+    assert rows(db, "current_balance", "balance_history", "account_id || ' ' || day") == {
+        f"card-2 {day(20)}": 333, f"card-2 {day(0)}": 100, f"chk-2 {day(20)}": 333, f"chk-2 {day(0)}": 900}
+    for table, key in (("credits", "name"), ("bills", "name"), ("transit_choices", "txn_id")):
+        assert set(rows(db, "account_id", table, key).values()) == {"card-2"}
+    assert set(rows(db, "account_id", "transit_choices", "txn_id")) == {"t2-2"}
+
+
+def test_accounts_that_look_alike_are_never_taken_for_each_other(again):
+    c, db, bank = again
+
+    def saving(aid, name, mask="1234", **more):
+        return acct(aid, name, "depository", 5, mask, subtype=more.get("subtype", "savings"))
+    others = [saving("v", "Vault", "5678"), saving("w", "Vault", "5678"), saving("x", "Odd", None)]
+    bank.listed = [saving("a", "Trip"), saving("b", "House"), saving("c", "Checking", subtype="checking"), *others]
+    bank.books = [buy(f"t{n}", 10, ago=20, account=n) for n in "abcvwx"]
+    connect(c)
+    c.post("/api/plaid/items/item1/remove")
+    # The bank gave two of them another name meanwhile: House has a look-alike, Checking hasn't.
+    bank.listed = [saving("a", "Trip"), saving("b", "Rent"), saving("c", "Everyday", subtype="checking"), *others]
+    connect(c)
+    apart = "bvwx"
+    assert rows(db, "account_id") == {f"t{n}-2": f"{n}-2" for n in "abcvwx"} | {f"t{n}-1": f"{n}-1" for n in apart}
+    assert {a for a, v in rows(db, "visibility", "accounts", "account_id").items() if v == "archived"} == {f"{n}-1" for n in apart}
+    # Another bank with an account that looks the same.
+    c.post("/api/plaid/items/item2/remove")
+    connect(c, institution={"institution_id": "ins_2", "name": "Beta"})
+    assert rows(db, "account_id")["tc-2"] == "c-2"
+
+
+def test_an_account_the_bank_gives_a_new_id_counts_once(db):
+    chk = acct("chk", "Checking", "depository", 900.0, "2002")
+    bank = Bank(acct(), chk)
+    bank.sync(db, buy("t1", 12, ago=20), buy("t2", 8, ago=2), buy("t3", 5, ago=1, pending=True), buy("t4", 6, ago=1, pending=True))
+    edit(db, "t1", note="with Sam", reviewed=0)
+    edit(db, "t3", note="lunch", reviewed=1)
+    edit(db, "t4", note="snack")
+    news(db)
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET display_name='Everyday' WHERE account_id='card'")
+    bank.listed = [acct("new"), chk]
+    bank.sync(db)  # the account first, and its history later: longer than before
+    assert rows(db, "display_name, visibility", "accounts", "account_id")["new"] == ("Everyday", "everyday")
+    assert set(rows(db)) == {"t1", "t2", "t3", "t4"} and set(rows(db, "account_id").values()) == {"new"}
+    bank.sync(db, buy("n0", 30, ago=200, account="new"), buy("n1", 12, ago=20, account="new"), buy("n2", 8, ago=2, account="new"),
+              buy("n3", 5, ago=1, pending=True, account="new"), buy("n4", 7, ago=0, account="new"))  # posted, with a tip
+    assert rows(db, "reviewed, note") == {"n0": (1, None), "n1": (0, "with Sam"), "n2": (0, None), "n3": (1, "lunch"),
+                                         "n4": (0, "snack")}
+    assert news(db) == set()
+
+    # Two that look alike and were listed next to each other: the one that's left isn't the other.
+    bank.listed = [acct("a", "Trip", "depository", 5, "1234"), acct("b", "House", "depository", 6, "1234")]
+    bank.sync(db, buy("ta", 3, account="a"))
+    bank.listed = bank.listed[1:]
+    bank.sync(db)
+    assert rows(db, "account_id")["ta"] == "a"
+
+
+def test_an_account_the_bank_no_longer_lists_stops_counting(db):
+    chk, old = acct("chk", "Checking", "depository", 900.0, "2002"), acct("old", "Trip", "depository", 500.0, "3003")
+    bank = Bank(acct(), chk, old)
+    bank.sync(db, buy("t0", 1, ago=9, account="old"), buy("t1", 12, ago=5, account="old"), buy("p1", 3, pending=True, account="old"))
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET visibility='less' WHERE account_id='old'")
+        conn.execute("UPDATE balance_history SET day=? WHERE account_id='old'", (day(4),))
+
+    def state():
+        return rows(db, "current_balance, visibility, in_net_worth, item_id", "accounts", "account_id")["old"]
+
+    def worth(ago):
+        found = next(s for s in account_series(db, datetime.now(PACIFIC).date()) if s["id"] == "old")
+        return found["value"](day(ago))[0]
+    before = state()
+    bank.listed = [acct(), chk]
+    bank.sync(db)
+    assert state() == before  # it may only be left out of one answer
+    since = (datetime.now(PACIFIC) - timedelta(days=1, minutes=1)).isoformat(timespec="seconds")
+    with db.connect() as conn:
+        conn.execute("UPDATE accounts SET missing_since=? WHERE account_id='old'", (since,))
+    bank.listed = []
+    bank.sync(db)
+    assert state() == before  # no accounts at all: the bank has a bad day
+    bank.listed = [acct(), chk]
+    bank.sync(db)
+    assert state() == (0, "archived", 1, "closed:" + before[3])
+    assert [worth(n) for n in (7, 3, 0)] == [512, 500, 0]  # what came before stays
+    assert set(rows(db)) == {"t0", "t1"}  # nothing would post the pending one
+    # The bank lists it again.
+    bank.listed = [acct(), chk, old]
+    bank.sync(db)
+    assert state() == before and rows(db, "missing_since", "accounts", "account_id")["old"] is None
+    assert [worth(n) for n in (3, 1, 0)] == [500, 500, 500]
+
+
+def test_a_bank_connected_twice_counts_once(again):
+    c, db, bank = again
+    bank.books = [buy("t1", 12, ago=20), buy("p1", 9, ago=1, pending=True)]
+    connect(c)
+    edit(db, "t1-1", note="with Sam")
+    edit(db, "p1-1", note="lunch", reviewed=1)
+    # A second connection with only one of its accounts: the two stay as they are.
+    everything, bank.listed = bank.listed, bank.listed[:1]
+    connect(c)
+    assert bank.dropped == [] and set(rows(db, "status", "plaid_items", "item_id")) == {"item1", "item2"}
+    assert set(rows(db)) == {"t1-1", "p1-1", "t1-2", "p1-2"}
+    c.post("/api/plaid/items/item2/remove")
+    with db.connect() as conn:
+        conn.execute("UPDATE plaid_items SET investments='on'")
+        conn.execute("DELETE FROM transactions WHERE id LIKE '%-2'")
+        conn.execute("DELETE FROM accounts WHERE account_id LIKE '%-2'")
+    # With all of them: the new connection takes the old one's place.
+    bank.listed, bank.dropped = everything, []
+    connect(c)
+    assert bank.dropped == ["tok1"] and rows(db, "investments", "plaid_items", "item_id") == {"item3": "consent"}
+    assert rows(db, "note, reviewed, posted_at") == {"t1-3": ("with Sam", 1, None), "p1-3": ("lunch", 1, None)}
+    assert set(rows(db, "name", "accounts", "account_id")) == {"card-3", "chk-3"}
+
+
+def test_an_older_connection_is_kept_until_plaid_drops_it(again, monkeypatch):
+    c, db, bank = again
+    bank.books = [buy("t1", 12, ago=20)]
+    connect(c)
+
+    async def fails(token):
+        raise PlaidError(500, {"error_code": "INTERNAL_SERVER_ERROR"})
+    with monkeypatch.context() as m:
+        m.setattr(bank, "remove_item", fails)
+        connect(c)
+        assert set(rows(db, "status", "plaid_items", "item_id")) == {"item1", "item2"}
+    c.post("/api/sync")
+    assert bank.dropped == ["tok1"] and set(rows(db)) == {"t1-2"}
+    assert set(rows(db, "status", "plaid_items", "item_id")) == {"item2"}
+
+
+def test_connecting_a_bank_works_when_its_accounts_take_a_moment(again):
+    c, db, bank = again
+    bank.down = 1
+    connect(c, syncs=1)
+    assert set(rows(db, "name", "accounts", "account_id")) == {"card-1", "chk-1"}
+
+
+def test_the_year_of_an_ira_contribution_survives_a_new_id(db):
+    def move(tid, ago, amount=-500.0):
+        return {"investment_transaction_id": tid, "account_id": "ira", "date": day(ago), "name": "Contribution",
+                "amount": amount, "type": "cash", "subtype": "contribution"}
+
+    class Broker(Bank):
+        async def investments_holdings(self, token):
+            return {}
+
+        async def investments_transactions(self, token, start, end):
+            return {"investment_transactions": self.moves}
+    bank = Broker(acct("ira", "Roth", "investment"))
+    with db.connect() as conn:
+        conn.execute("UPDATE plaid_items SET investments='on'")
+    bank.moves = [move("m1", 30), move("m2", 30), move("m3", 9)]
+    bank.sync(db)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO contribution_years VALUES ('m1', 2025), ('m2', 0)")
+    bank.moves = [move("n1", 30), move("n2", 30), move("n3", 9), move("n4", 8)]
+    bank.sync(db)
+    assert set(rows(db, "date", "investment_txns")) == {"n1", "n2", "n3", "n4"}
+    chosen = rows(db, "year", "contribution_years")
+    assert (chosen["n1"], chosen["n2"]) == (2025, 0) and not {"n3", "n4"} & set(chosen)

@@ -176,6 +176,8 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
             for b in could_be[key]:
                 if b.get("archived_on") and t["date"] > b["archived_on"]:
                     continue  # archived: keeps tagging old charges, not new ones
+                if b["owners"].get(t["id"], b["id"]) != b["id"]:
+                    continue  # fits another bill of this merchant better
                 if (b["kind"] == "income") == income and bill_matches(b, key, amount, d, series.get(b["id"])):
                     t["bill"] = b
                     break

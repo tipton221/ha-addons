@@ -5,7 +5,8 @@ the loans table. Its payments are the transactions tagged with the recurring bil
 
 PSLF counts qualifying months, not payments: the count entered from studentaid.gov (as of its
 "last updated" date) plus one for each later month with a payment, unless that month is marked as
-not counting (for example a payment made between jobs). Paying twice in a month still adds one.
+not counting (for example a payment made between jobs). Paying twice in a month still adds one, and a
+month with a payment on or before the count's date is in the count already.
 
 Projections step month by month: interest on the balance at the yearly rate / 12, minus the
 payment. Under PSLF the balance left after the 120th qualifying payment is forgiven.
@@ -62,10 +63,10 @@ def loan_accounts(db: Database) -> list[dict]:
             "(SELECT MAX(day) FROM manual_balances WHERE account_id = m.account_id)")}
     for a in accts:
         if a["source"] == "plaid":
-            a["balance"], a["as_of"] = abs(a["current_balance"] or 0.0), None
+            a["balance"], a["as_of"], a["known"] = abs(a["current_balance"] or 0.0), None, a["current_balance"] is not None
         else:
             day, bal = latest.get(a["account_id"], (None, 0.0))
-            a["balance"], a["as_of"] = abs(bal), day
+            a["balance"], a["as_of"], a["known"] = abs(bal), day, day is not None
     return accts
 
 
@@ -122,8 +123,8 @@ def loans(db: Database, today: date) -> list[dict]:
         loan = {"id": a["account_id"], "name": a["name"], "source": a["source"], "balance": round(a["balance"], 2),
                 "as_of": a["as_of"], "rate": a.get("rate"), "payment": a.get("payment"), "bill_id": a.get("bill_id"),
                 "recert": a.get("recert"), "pslf": bool(a.get("pslf")), "has_details": a.get("rate") is not None,
-                "original": a.get("original"), "paid_since": len(since_entry), "estimated": bool(since_entry)}
-        if a.get("original") and a["original"] > 0:
+                "original": a.get("original"), "paid_since": len(since_entry), "estimated": bool(since_entry), "known": a["known"]}
+        if a.get("original") and a["original"] > 0 and a["known"]:
             paid = max(0.0, min(1.0, (a["original"] - a["balance"]) / a["original"]))
             loan["paid_pct"] = round(100 * paid, 1)
             loan["paid"] = round(max(0.0, a["original"] - a["balance"]), 2)
@@ -136,9 +137,12 @@ def loans(db: Database, today: date) -> list[dict]:
         if loan["pslf"]:
             base = a.get("pslf_count") or 0
             as_of = a.get("pslf_as_of") or today.isoformat()
+            pays = payments(db, a.get("bill_id"), as_of[:7] + "-01")
+            counted = {t["date"][:7] for t in pays if t["date"] <= as_of}   # in the count already
             months: dict[str, list[dict]] = {}
-            for t in payments(db, a.get("bill_id"), (date.fromisoformat(as_of) + timedelta(days=1)).isoformat()):
-                months.setdefault(t["date"][:7], []).append(t)
+            for t in pays:
+                if t["date"][:7] not in counted:
+                    months.setdefault(t["date"][:7], []).append(t)
             month_rows = []
             for m in sorted(months):
                 counts = marks.get((a["account_id"], m), 1)
@@ -148,9 +152,9 @@ def loans(db: Database, today: date) -> list[dict]:
             count = min(PSLF_TARGET, base + added)
             left = PSLF_TARGET - count
             # The next payment is this month's, unless this month already has one.
-            first = month_add(this_month, 1) if this_month in months else this_month
-            pslf = {"base": base, "as_of": as_of, "added": added, "count": count, "left": left, "months": month_rows,
-                    "pct": round(100 * count / PSLF_TARGET, 1)}
+            first = month_add(this_month, 1) if this_month in months or this_month in counted else this_month
+            pslf = {"base": base, "as_of": as_of, "dated": bool(a.get("pslf_as_of")), "added": added, "count": count,
+                    "left": left, "months": month_rows, "pct": round(100 * count / PSLF_TARGET, 1)}
             if left and payment > 0:
                 after = project(a["balance"], rate, payment, left)
                 pslf.update({"last_month": month_add(first, left - 1), "forgiven": after["balance"],

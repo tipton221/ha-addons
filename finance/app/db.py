@@ -339,6 +339,7 @@ class Database:
                 ("refund_late", "INTEGER"),  # 1 once it went back to the inbox for a refund that didn't come
                 ("credit_id", "INTEGER"),    # NULL: matched by rule; 0: not a card credit; >0: this credit
                 ("no_average", "INTEGER"),   # 1: left out of averages (a one-time bonus, an odd charge)
+                ("earlier", "TEXT"),         # the day its account came back under a new id, until that history is in
             ],
             "pending_gone": [
                 ("refund_due", "TEXT"), ("no_average", "INTEGER"),
@@ -367,6 +368,9 @@ class Database:
                 ("track_returns", "INTEGER"),  # 1/0: show (or hide) in Investments; NULL: by account type
                 ("contribution_bill", "INTEGER"),  # IRA: recurring bill whose tagged transfers are contributions
                 ("bank_name", "TEXT"),       # the bank's name, kept when its connection is removed
+                ("institution_id", "TEXT"),  # Plaid's id for the bank, kept along with it
+                ("was_visibility", "TEXT"), ("was_in_net_worth", "INTEGER"),  # before that, for when it's connected again
+                ("missing_since", "TEXT"),   # when its bank stopped listing it (Pacific)
             ],
             "categories": [
                 ("kind", "TEXT"),            # spending, income, saving, debt, or transfer (see insights.py)
@@ -379,6 +383,8 @@ class Database:
                 ("archived_on", "TEXT"),                    # set when archived: tags charges up to this date only
                 ("window_months", "INTEGER"),               # paid any time up to N months before the due date
                 ("price_ignored", "REAL"),                  # a new price the user chose to ignore
+                ("moved_after", "TEXT"),                    # the last charge's date when next_due_override was picked:
+                                                            # it moves only the payment after that one
             ],
             "credits": [
                 ("keys", "TEXT NOT NULL DEFAULT ''"),       # merchants taken over from a deleted income bill (one per line)

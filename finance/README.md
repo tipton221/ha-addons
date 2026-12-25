@@ -42,6 +42,13 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.79:
+
+- A bill's next date follows the charge that paid it: one charge pays one bill, a changed price still counts as the payment, and days 29 to 31 come back after February. Income can be twice a month.
+- A bank connected again picks up its earlier history, and an account the bank no longer lists stops counting in the totals.
+- Loans show a minus sign, and say when a payment is overdue. A payment made by the forgiveness count's date is already in the count.
+- Receipts on Insights add up to the total they show, and the investments chart knows the money put in on each day.
+
 Version 2.2.77:
 
 - Only the history of a new connection, or of an account added in the last few days, arrives already reviewed. A purchase that comes in more than a week late waits in To review like any other.

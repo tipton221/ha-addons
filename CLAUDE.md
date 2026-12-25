@@ -21,3 +21,7 @@ Public repository of Mike's personal Home Assistant add-ons. Home Assistant inst
 
 - Tests: `python -m pytest finance/tests` (needs the packages in `finance/requirements.txt` plus pytest).
 - Local run: see `finance/README.md`.
+
+## Past errors
+
+Before changing the finance add-on, read the lessons from past audits. They are in the private `finance-apple` repository (`audits/README.md`), because this one is public. When a change fixes an open item there, mark it fixed there, and don't describe the finding here.
