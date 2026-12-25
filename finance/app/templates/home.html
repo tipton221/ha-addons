@@ -1,94 +1,9 @@
 {% extends "base.html" %}
-{% from "_txn.html" import txn_row %}
-{% from "_bill_form.html" import bill_form with context %}
-{% set nav = "inbox" %}
 {% block page %}home{% endblock %}
 {% block content %}
-<header class="top">
-  <h1>Inbox</h1>
-  <div class="actions">
-    {% if plaid_ready %}
-    <button id="sync" class="icon-btn" aria-label="Sync now" title="Sync now">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
-    </button>
-    {% endif %}
-  </div>
-</header>
-
-{% if attention %}
-<div class="banner warn">{{ attention }} bank connection{{ "s need" if attention > 1 else " needs" }} attention. <a href="/accounts">Open Accounts</a></div>
-{% endif %}
-
-<a id="coverage" class="card hero {{ 'ok' if cov.ok else 'short' }}" href="/bills">
-  <span class="eyebrow">Left {% if cov.waiting %}until payday{% else %}through {{ cov.payday.isoformat() | shortdate }}{% endif %}</span>
-  <span class="big-number">{{ cov.left | money }}</span>
-  <span class="parts">
-    <span>Cash <b>{{ cov.cash | money }}</b></span>
-    <span>Cards <b>{{ (cov.cards + cov.pending) | money }}</b></span>
-    <span>Bills due <b>{{ cov.due_total | money }}</b></span>
-  </span>
-  {% set waiting = cov.transit | rejectattr("late") | list %}
-  {% if waiting %}<span class="transit-note">Counts {{ waiting | length }} payment{{ "" if waiting | length == 1 else "s" }} in transit as posted</span>{% endif %}
-</a>
-
-<section class="card" id="review-card">
-  <div class="card-head">
-    <h2>To review<span class="count {% if not inbox %}zero{% endif %}" id="inbox-count">{{ inbox | length }}</span></h2>
-    {% if inbox %}<button id="review-all">Mark all reviewed</button>{% endif %}
-  </div>
-  <ul class="list" id="inbox">
-    {% for t in inbox %}{{ txn_row(t, review=True) }}{% endfor %}
-  </ul>
-  <p class="empty" id="inbox-empty" {% if inbox %}hidden{% endif %}><span class="done-mark">✓</span>All caught up</p>
+{# Every screen is in the iPhone app. Its web view lands here after signing in, then goes back to the app's own screen. #}
+<section class="card narrow center">
+  <h1>Finance</h1>
+  <p class="muted">You're signed in. Everything else is in the iPhone app.</p>
 </section>
-
-<section class="card">
-  <div class="card-head" id="all-head">
-    <h2>{{ "Pending" if pending_only else "All transactions" }}</h2>
-    <button class="filter pending-toggle {% if pending_only %}on{% endif %}" id="pending-filter" aria-pressed="{{ 'true' if pending_only else 'false' }}">Pending only{% if pending_count %}<span class="count {% if not pending_only %}zero{% endif %}">{{ pending_count }}</span>{% endif %}</button>
-  </div>
-  {% if accounts | length > 1 %}
-  <div class="filters" id="filters" role="radiogroup" aria-label="Show transactions from">
-    <button class="filter {% if not selected %}on{% endif %}" data-account="" role="radio" aria-checked="{{ 'false' if selected else 'true' }}">All accounts</button>
-    {% set ns = namespace(less=0) %}
-    {% for a in accounts if a.visibility != "archived" or a.account_id == selected %}
-    {% set extra = a.visibility != "everyday" and a.account_id != selected %}
-    {% if extra %}{% set ns.less = ns.less + 1 %}{% endif %}
-    <button class="filter {% if a.account_id == selected %}on{% endif %}{% if extra %} less-used{% endif %}" data-account="{{ a.account_id }}" role="radio" aria-checked="{{ 'true' if a.account_id == selected else 'false' }}" title="{{ a.label }}"{% if extra %} hidden{% endif %}>{{ a.pill }}</button>
-    {% endfor %}
-    {% if ns.less %}<button class="filter more-filters" id="more-filters" aria-expanded="false">More ({{ ns.less }})</button>{% endif %}
-  </div>
-  {% endif %}
-  <div id="scheduled-wrap">
-  {% if upcoming %}
-  <details class="scheduled sched-panel" id="scheduled">
-    {% set soon = upcoming[-1] %}
-    <summary>
-      <span class="sched-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="3"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span>
-      <span class="sched-title">Scheduled <span class="count sched-count">{{ upcoming | length }}</span></span>
-      <span class="muted small sched-next">Next {{ soon.next_due.isoformat() | shortdate }} · {{ soon.name }}</span>
-      <span class="sched-total small">-{{ upcoming_out | money }}{% if upcoming_in %}<br><span class="up">+{{ upcoming_in | money }}</span>{% endif %}</span>
-      <span class="chev-down" aria-hidden="true">›</span>
-    </summary>
-    <ul class="list">
-      {% for b in upcoming %}
-      <li class="edit-row" role="button" tabindex="0" data-editor="sched-{{ b.id }}">
-        <div class="grow">
-          <span><span class="pill tag bill-{{ b.id }}">↻ {{ b.name }}</span></span>
-          <span class="muted small">{{ b.next_due.isoformat() | shortdate }} · {{ cadence_label[b.cadence] }}</span>
-        </div>
-        <span class="amount {% if b.kind == 'income' %}inflow{% endif %}">{% if b.varies %}≈ {% endif %}{{ (b.amount if b.kind == 'income' else 0 - b.amount) | money }}</span>
-        <template id="sched-{{ b.id }}">{{ bill_form(b) }}</template>
-      </li>
-      {% endfor %}
-    </ul>
-  </details>
-  {% endif %}
-  </div>
-  <div id="all">
-    {% include "_rows.html" %}
-    {% if not groups %}<p class="empty">No {{ "pending" if pending_only else "reviewed" }} transactions{% if selected %} for this account{% endif %}.</p>{% endif %}
-  </div>
-</section>
-{% if last_sync %}<p class="muted small center">Last synced {{ last_sync | local }}</p>{% endif %}
 {% endblock %}

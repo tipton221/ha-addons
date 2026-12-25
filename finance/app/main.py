@@ -38,12 +38,12 @@ from .loans import loans
 from .answers import Answers
 from .apns import APNs
 from .alerts import Alerts, Backoff, alert_id
-from .push import (broken_keys, keep_list, kinds as push_kinds, listed, new_issues, new_purchases, send as push_send,
-                   set_kinds as set_push_kinds, vapid_keys)
-from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, pay_days, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
+from .push import (broken_keys, keep_list, kinds as push_kinds, listed, new_issues, new_purchases,
+                   set_kinds as set_push_kinds)
+from .bills import CADENCES, has_key, cadence_text, make_cadence, pay_days, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations, unusual,
                        spending_rows, add_up)
-from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve, set_no_transfer,
+from .ledger import (COLORS, categories, category_counts, group_by_date, list_transactions, merchant_key, pair_transfers, resolve, set_no_transfer,
                      seed_categories, set_merchant_rule, valid_color, is_starter, mark_starters, move_nameless_rule,
                      TRANSFER_CATEGORY)
 from . import ask as plain_search, credits as card_credits, reviews as month_reviews
@@ -68,9 +68,13 @@ CLOSED_NEWS_DAYS = 4   # how long after it went missing an account its bank stop
 ENDING = ("PENDING_DISCONNECT", "PENDING_EXPIRATION")
 AASA_PATH = "/.well-known/apple-app-site-association"
 WEBHOOK_PATH = "/plaid/webhook"
+# The app's screens. Signed in, each address answers with one small page: the app's web view goes there
+# after a sign-in, sees where it is, and shows its own screen.
+APP_SCREENS = ("/", "/bills", "/accounts", "/insights", "/search")
 WEBHOOK_DELAY = 10   # seconds: a burst of webhooks (one per connection or product) runs one sync
-PUBLIC_PATHS = {"/favicon.ico", "/manifest.json", "/sw.js", "/login", "/setup", "/api/auth/options", "/api/auth/verify",
+PUBLIC_PATHS = {"/favicon.ico", "/login", "/setup", "/api/auth/options", "/api/auth/verify",
                 "/api/register/options", "/api/register/verify", "/api/signin-code/use"}
+
 
 def num(value) -> float:
     """A number typed in a field, which may have a $ and thousands commas (1,234.50)."""
@@ -305,27 +309,20 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
     apns = APNs(settings.data_dir / "apns.p8", settings.apns_key_id, settings.apple_app_id)
 
-    async def notify(message: dict, skip: str = "") -> int:
-        """Send a notification to every device: Web Push subscriptions and the native app's devices.
-        skip is one device to leave out (a Web Push endpoint or an app device token)."""
-        return (await push_send(db, message, push_subject(), skip=skip)
-                + await apns.send(db, message, skip=skip))
-
-    def push_subject() -> str:
-        """Who sends the pushes (required by push services): the app's own address."""
-        return settings.public_url if settings.public_url.startswith("https://") else "mailto:finance@localhost.invalid"
+    async def notify(message: dict) -> int:
+        """Send a notification to every device with the app."""
+        return await apns.send(db, message)
 
     def reaches() -> bool:
         """Whether any device has notifications on."""
         with db.connect() as conn:
-            return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM push_subs) OR EXISTS(SELECT 1 FROM apns_devices)").fetchone()[0])
+            return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM apns_devices)").fetchone()[0])
 
     async def alert(message: dict) -> int:
         """Send one of the messages below, with the badge as it is now. Returns how many devices accepted it."""
         n = badge_count()
         sent = await notify({**message, "badge": n})
         if sent:
-            db.set_kv("push_last_badge", str(n))
             db.set_kv("apns_badge", str(n))  # the notification sets the app's badge
         return sent
 
@@ -580,30 +577,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """An amount that is taken off: "-$25.00", and not "--$25.00" or "-$0.00"."""
         return money(0 - value)
 
-    def local_time(iso: str | None) -> str:
+    def day_and_time(iso: str | None) -> str:
         if not iso:
             return ""
         dt = datetime.fromisoformat(iso).astimezone(PACIFIC)
         return dt.strftime("%b %-d, %-I:%M %p")
 
-    templates.env.filters["money"] = money
-    templates.env.filters["local"] = local_time
-
-    def category(t) -> str:
-        """Plaid's detailed category without its group prefix, e.g. FOOD_AND_DRINK_GROCERIES -> Groceries."""
-        primary, detail = t.get("category") or "", t.get("category_detail") or ""
-        label = detail[len(primary) + 1:] if primary and detail.startswith(primary + "_") else (detail or primary)
-        return label.replace("_", " ").capitalize()
-
     # Static files carry a version in their URL, so an update never runs with an old cached script.
     templates.env.globals["asset_v"] = str(int(max(f.stat().st_mtime for f in (HERE / "static").rglob("*") if f.is_file())))
-    # Keep a short trailing part with the word before it: "403 (b)" never breaks before "(b)".
-    templates.env.filters["keep"] = lambda text: re.sub(r" (\(?\w{1,3}\)?)$", "\u00a0\\1", str(text or ""))
-    templates.env.filters["month_label"] = lambda m: date(int(m[:4]), int(m[5:7]), 1).strftime("%b %Y") if m else ""
+
+    def month_label(m: str | None) -> str:
+        return date(int(m[:4]), int(m[5:7]), 1).strftime("%b %Y") if m else ""
+
     def inbox_count() -> int:
         with db.connect() as conn:
             return conn.execute("SELECT COUNT(*) FROM transactions WHERE source='plaid' AND reviewed=0").fetchone()[0]
-    templates.env.globals["inbox_count"] = inbox_count  # the badge on the Inbox tab
 
     def account_issues() -> int:
         """Things to fix in Settings: a bank connection that needs a new sign-in, or one waiting for
@@ -615,15 +603,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     def badge_count() -> int:
         """The number on the app's icon: what there is to review and to fix."""
         return inbox_count() + account_issues()
-    templates.env.globals["account_issues"] = account_issues
-    templates.env.globals["category"] = category
-    templates.env.filters["shortdate"] = shortdate
-    templates.env.globals["cadence_label"] = CadenceLabels()
+
     # For the form: a stored schedule as (choice, N): a named one, or every N months or years.
     def cadence_parts(c):
         return ((c, "") if c in CADENCES or not c else ("semimonthly", "") if pay_days(c) else
                 ("years", step_months(c) // 12) if step_months(c) % 12 == 0 else ("months", step_months(c)))
-    templates.env.globals["cadence_parts"] = cadence_parts
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -657,7 +641,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             if not sessions.valid(session):
                 if path.startswith("/api/"):
                     return JSONResponse({"error": "login required"}, status_code=401)
-                target = "/setup" if passkeys.count() == 0 else "/login"
+                # next: the app opens a tab's address to sign in, and shows that tab again once back on it.
+                target = ("/setup" if passkeys.count() == 0 else
+                          f"/login?next={path}" if path in APP_SCREENS else "/login")
                 return RedirectResponse(target, status_code=303)
             sessions.renew(session)
 
@@ -796,7 +782,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         resp.delete_cookie(SESSION_COOKIE)
         return resp
 
-    # ---------- app pages ----------
+    # ---------- the signed-in page ----------
+
+    async def signed_in(request: Request):
+        return templates.TemplateResponse(request, "home.html", {})
+
+    for path in APP_SCREENS:
+        app.get(path, response_class=HTMLResponse)(signed_in)
+
+    # ---------- what the screens show ----------
 
     def schedule() -> dict:
         raw = db.get_kv("payday_schedule")
@@ -882,10 +876,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "accounts": plaid_accounts(), "selected": selected, "chosen": chosen, "pending_only": pending_only,
             "pending_count": pending_count,
         }
-
-    @app.get("/", response_class=HTMLResponse)
-    async def home(request: Request, account: str = "", pending: int = 0):
-        return templates.TemplateResponse(request, "home.html", inbox_context(account, pending))
 
     # ---------- JSON for the native app ----------
 
@@ -1021,38 +1011,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                          for a in plaid_accounts() if a["visibility"] == "everyday"],
         }
 
-    @app.get("/api/transactions/page", response_class=HTMLResponse)
-    async def more_transactions(request: Request, before: str, account: str = "", pending: int = 0):
-        try:
-            d, rid = before.split(":")
-            date.fromisoformat(d)
-            int(rid)
-        except ValueError:
-            raise HTTPException(400, "Bad cursor")
-        rows = resolve(db, all_list(account_filter(account), before=(d, rid), pending=bool(pending)))
-        return templates.TemplateResponse(request, "_rows.html", {
-            "groups": group_by_date(rows, today()), "more": page_after(rows)})
-
     @app.get("/favicon.ico")
     async def favicon():
         return FileResponse(HERE / "static" / "icons" / "favicon-32.png", media_type="image/png")
-
-    @app.get("/manifest.json")
-    async def manifest():
-        return JSONResponse({
-            "name": "Finance", "short_name": "Finance", "start_url": "/", "scope": "/",
-            "display": "standalone", "background_color": "#07080b", "theme_color": "#07080b",
-            "icons": [
-                {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
-                {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"},
-                {"src": "/static/icons/icon-512-maskable.png", "sizes": "512x512", "type": "image/png",
-                 "purpose": "maskable"},
-            ],
-        }, media_type="application/manifest+json")
-
-    @app.get("/colors.css")
-    async def colors_stylesheet():
-        return Response(colors_css(db), media_type="text/css")
 
     def find_txn(source: str, tid: str) -> dict:
         rows = list_transactions(db, where="t.source = ? AND t.id = ?", params=(source, tid), limit=1, raw=True) \
@@ -1370,19 +1331,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             ids = [(r["rowid"],) for r in rows if merchant_key(dict(r)) == key]
             conn.executemany("UPDATE transactions SET name_override=NULL WHERE rowid=?", ids)
 
-    @app.post("/api/rows")
-    async def render_rows(request: Request):
-        """Fresh HTML for transaction rows already on the page, so a save does not reload the page."""
-        body = await request.json()
-        wanted = {str(r["id"]): bool(r.get("review")) for r in body.get("rows", [])[:900]}
-        dated = {str(r["id"]) for r in body.get("rows", [])[:900] if r.get("dated")}
-        if not wanted:
-            return {"rows": {}}
-        marks = ",".join("?" * len(wanted))
-        rows = resolve(db, list_transactions(db, where=f"t.id IN ({marks})", params=tuple(wanted), limit=len(wanted)))
-        macro = templates.env.get_template("_txn.html").make_module({}).txn_row
-        return {"rows": {t["id"]: str(macro(t, review=wanted[t["id"]], dated=t["id"] in dated)) for t in rows}}
-
     @app.get("/api/merchant-names")
     async def merchant_names(request: Request):
         return await answer(request, merchant_names_data)
@@ -1394,29 +1342,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             counts[t["display_name"]] = counts.get(t["display_name"], 0) + 1
         return {"names": [n for n, _ in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))][:2000]}
 
-    @app.get("/accounts", response_class=HTMLResponse)
-    async def accounts_page(request: Request):
-        with db.connect() as conn:
-            items = [dict(r) for r in conn.execute(
-                "SELECT item_id, institution, status, error_code, update_status, last_sync_at, products, investments, "
-                "(SELECT COUNT(*) FROM accounts a WHERE a.item_id = plaid_items.item_id AND a.type='investment') AS invest_accounts "
-                "FROM plaid_items ORDER BY institution")]
-            total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
-        return templates.TemplateResponse(request, "accounts.html", {
-            "settings": settings, "plaid_ready": plaid is not None, "items": items,
-            "accounts": plaid_accounts(), "total": total,
-            "push_clear_others": db.get_kv("push_clear_others") == "1",
-            "categories": categories(db), "colors": COLORS, "rules": merchant_rule_list(),
-            "kind_labels": KIND_LABELS, "kind_pills": KIND_PILLS, "server_update": server_update(),
-        })
-
     def plaid_updates_line() -> str | None:
         """How new Plaid data arrives, for Accounts › Connections."""
         if plaid is None or not settings.plaid_webhook_url:
             return None
         at = db.get_kv("plaid_webhook_at")
         if at:
-            return f"Plaid tells the app when it has new transactions (last {templates.env.filters['local'](at)}), and it checks every hour too."
+            return f"Plaid tells the app when it has new transactions (last {day_and_time(at)}), and it checks every hour too."
         return "Plaid tells the app when it has new transactions (none received yet), and it checks every hour too."
 
     @app.get("/api/accounts")
@@ -1432,7 +1364,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "(SELECT COUNT(*) FROM accounts a WHERE a.item_id = plaid_items.item_id AND a.type='investment') AS invest_accounts "
                 "FROM plaid_items ORDER BY institution")]
             total = conn.execute("SELECT COUNT(*) AS n FROM transactions WHERE source='plaid'").fetchone()["n"]
-        local = templates.env.filters["local"]
+        local = day_and_time
         used = category_counts(db)
         accounts = []
         for a in plaid_accounts():
@@ -1516,7 +1448,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                        "category": {"id": r["category"]["id"], "name": r["category"]["name"],
                                     "color": hex_color(r["category"].get("color"))} if r["category"] else None}
                       for r in merchant_rule_list()],
-            "push_clear_others": db.get_kv("push_clear_others") == "1", "notifications": push_kinds(db),
+            "notifications": push_kinds(db),
             "total": f"{total} transactions stored", "version": version, "updating": bool(u and u["state"] == "updating"),
             "colors": [{"name": c, "hex": HEX_COLORS[c]} for c in COLORS],
         }
@@ -1536,10 +1468,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         except (OSError, ValueError):
             return None
         return info if isinstance(info, dict) and info.get("state") else None
-
-    @app.get("/api/server-update")
-    async def server_update_status():
-        return server_update() or {}
 
     def merchant_rule_list() -> list[dict]:
         """Merchant renames and categories, with how many transactions each covers."""
@@ -1622,25 +1550,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"ok": True, "count": len(ids)}
 
     # ---------- bills ----------
-
-    @app.get("/bills", response_class=HTMLResponse)
-    async def bills_page(request: Request):
-        today = datetime.now(PACIFIC).date()
-        everything = bill_status(db, today)
-        archived = [b for b in everything if b["archived_on"]]
-        everything = [b for b in everything if not b["archived_on"]]
-        bills = [b for b in everything if b["kind"] != "income"]
-        income = [b for b in everything if b["kind"] == "income"]
-        cov = coverage(db, schedule(), today)
-        ids = [i["id"] for i in cov["transit"]]
-        transit_txns = {t["id"]: t for t in resolve(db, list_transactions(
-            db, where=f"t.id IN ({','.join('?' * len(ids))})", params=tuple(ids), limit=0))} if ids else {}
-        return templates.TemplateResponse(request, "bills.html", {
-            "bills": bills, "income": income, "archived": archived, "colors": COLORS, "schedule": schedule(), "accounts": plaid_accounts(),
-            "cov": cov, "transit_accounts": transit_options(db), "transit_txns": transit_txns, "today_iso": today.isoformat(),
-            "monthly_total": sum(b["monthly_equivalent"] for b in bills if b["active"] and not b["stale"]),
-            "monthly_income": sum(b["monthly_equivalent"] for b in income if not b["stale"]),
-        })
 
     # ---------- Bills JSON for the native app ----------
 
@@ -1873,18 +1782,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "account_id": t["account_id"], "auto_account": None, "varies": False, "window_months": None,
                 "is_payday": False, "active": True, "from_txn": t["id"]}
 
-    @app.get("/api/bills/form", response_class=HTMLResponse)
-    async def bill_form_from_transaction(request: Request, source: str, id: str):
-        """A new bill (or income) form filled in from a transaction."""
-        t = find_txn(source, id)
-        d = date.fromisoformat(t["date"])
-        prefill = {"name": t["display_name"], "match": t["merchant_key"], "amount": abs(t["amount"]),
-                   "kind": "income" if t["amount"] < 0 else "bill", "cadence": "monthly", "due_day": d.day,
-                   "account_choice": t["account_id"], "from_txn": t["id"]}
-        macro = templates.env.get_template("_bill_form.html").make_module(
-            {"accounts": plaid_accounts(), "colors": COLORS}).bill_form
-        return HTMLResponse(str(macro(None, prefill)))
-
     def bill_fields(body: dict) -> dict:
         try:
             out = {
@@ -2024,11 +1921,10 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def detect_bills():
         """Recurring charges not on the list yet, shown for confirmation. Nothing is added here."""
         found = new_candidates(db, detect(db, datetime.now(PACIFIC).date()))
-        html = templates.env.get_template("_bill_candidates.html").render(found=found)
         items = [{"match": c.match, "name": c.name, "amount": f"{'≈ ' if c.varies else ''}{money(c.amount)}",
                   "subtitle": f"{cadence_text(c.cadence)} · {c.count} charges · last {shortdate(c.last_seen.isoformat())}"}
                  for c in found]
-        return {"count": len(found), "html": html, "items": items}
+        return {"count": len(found), "items": items}
 
     @app.post("/api/bills/add-detected")
     async def add_detected(request: Request):
@@ -2203,10 +2099,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "excluded": len(rows) - len(counted), "quick": quick_ranges(today(), q),
         }
 
-    @app.get("/search", response_class=HTMLResponse)
-    async def search_page(request: Request):
-        return templates.TemplateResponse(request, "search.html", search_context(request))
-
     @app.get("/api/search")
     async def search_json(request: Request):
         return await answer(request, lambda: search_data(request))
@@ -2308,26 +2200,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         return {"nw": nw, "flow": flow, "cats": cats, "inv": inv, "balances": balances, "limits": limits(db, now),
                 "loans": loans(db, now),
                 "loan_bills": [b for b in bill_status(db, now) if b.get("kind") != "income" and not b.get("archived_on")]}
-
-    @app.get("/insights", response_class=HTMLResponse)
-    async def insights_page(request: Request):
-        now = today()
-        d = await run_in_threadpool(insights_data, now)
-        nw, flow, cats, inv = d["nw"], d["flow"], d["cats"], d["inv"]
-        data = {
-            "networth": nw["points"],
-            "months": flow,
-            "categories": {str(i): {"name": c["name"], "color": c["color"]} for i, c in cats.items()},
-            "today": now.isoformat(),
-            "investments": {"points": inv["chart"], "starts": inv["starts"]},
-        }
-        return templates.TemplateResponse(request, "insights.html", {
-            "nw": nw, "flow": flow, "notes": observations(flow, cats, now), "data": data,
-            "loans": d["loans"], "loan_bills": d["loan_bills"],
-            "inv": inv, "limits": d["limits"], "plans": PLANS, "tracked_ids": {a["id"] for a in inv["accounts"]},
-            "manual_kinds": MANUAL_KINDS, "manual_debts": MANUAL_DEBTS, "balances": d["balances"],
-            "today": now.isoformat(), "kind_labels": KIND_LABELS,
-        })
 
     def signed_money(v: float) -> str:
         return f"{'+' if v >= 0 else ''}{money(v)}"
@@ -2476,7 +2348,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "ira_accounts": [{"id": a["id"], "name": a["name"], "bill": a["bill"]} for a in lim["ira_accounts"]]}
 
     def loans_json(items: list) -> list:
-        month_label = templates.env.filters["month_label"]
         out = []
         for l in items:
             p = l.get("pslf_info")
@@ -2917,9 +2788,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         keep_task(asyncio.create_task(write_reviews()))
         return {"ok": True}
 
-    @app.get("/api/insights/spending", response_class=HTMLResponse)
-    async def month_spending(request: Request, m: str, format: str = ""):
-        """Every transaction counted as spending in a month, largest first, as editable rows."""
+    @app.get("/api/insights/spending")
+    async def month_spending(m: str):
+        """Every transaction counted as spending in a month, largest first."""
         try:
             first = date.fromisoformat(m + "-01")
         except ValueError:
@@ -2927,11 +2798,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         last = first.replace(day=calendar.monthrange(first.year, first.month)[1])
         rows = resolve(db, list_transactions(db, where="t.date >= ? AND t.date <= ?",
                                              params=(first.isoformat(), last.isoformat()), limit=0))
-        items = spending_rows(db, rows)
-        if format == "json":  # the native app
-            return JSONResponse({"items": [txn_json(t, dated=True) for t in items]})
-        macro = templates.env.get_template("_txn.html").make_module({}).txn_row
-        return HTMLResponse("".join(str(macro(t, dated=True)) for t in items))
+        return {"items": [txn_json(t, dated=True) for t in spending_rows(db, rows)]}
 
     @app.post("/api/accounts/{account_id}/net-worth")
     async def set_in_net_worth(account_id: str, request: Request):
@@ -3287,32 +3154,6 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         keep_task(asyncio.create_task(sync_quietly("Sync after connecting a bank")))
         return {"ok": True, "added": added}
 
-    @app.get("/sw.js")
-    async def service_worker():
-        """The service worker that shows notifications and sets the icon badge. Served from the root
-        so it covers the whole app."""
-        return Response((HERE / "static" / "sw.js").read_text(), media_type="text/javascript",
-                        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
-
-    @app.get("/api/push/key")
-    async def push_key():
-        return {"key": vapid_keys(db)[1]}
-
-    @app.post("/api/push/subscribe")
-    async def push_subscribe(request: Request):
-        sub_ = (await request.json()).get("subscription") or {}
-        keys = sub_.get("keys") or {}
-        endpoint = str(sub_.get("endpoint") or "")
-        if not endpoint.startswith("https://") or not keys.get("p256dh") or not keys.get("auth"):
-            raise HTTPException(400, "Not a push subscription")
-        with db.connect() as conn:
-            conn.execute("INSERT INTO push_subs (endpoint, p256dh, auth) VALUES (?, ?, ?) ON CONFLICT(endpoint) "
-                         "DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth", (endpoint, keys["p256dh"], keys["auth"]))
-            # What's already waiting isn't news: only transactions after this are announced.
-            conn.execute("INSERT OR IGNORE INTO push_told SELECT id FROM transactions WHERE source='plaid' AND reviewed=0")
-        db.set_kv("push_broken", json.dumps(sorted(broken_keys(sign_ins()))))
-        return {"ok": True}
-
     @app.post("/api/apns/register")
     async def apns_register(request: Request):
         """The native app's device token (sent by the app through this signed-in page)."""
@@ -3338,20 +3179,11 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             conn.execute("DELETE FROM apns_devices WHERE token=?", (token,))
         return {"ok": True}
 
-    @app.post("/api/push/unsubscribe")
-    async def push_unsubscribe(request: Request):
-        endpoint = str((await request.json()).get("endpoint") or "")
-        with db.connect() as conn:
-            conn.execute("DELETE FROM push_subs WHERE endpoint=?", (endpoint,))
-        return {"ok": True}
-
     @app.post("/api/push/settings")
     async def push_settings(request: Request):
-        """clear_others, and kinds: any of the notification switches (transactions, connections,
-        credits, prices, recap). Only what is sent changes."""
+        """kinds: any of the notification switches (transactions, connections, credits, prices,
+        recap). Only what is sent changes."""
         body = await request.json()
-        if "clear_others" in body:
-            db.set_kv("push_clear_others", "1" if body.get("clear_others") else "0")
         if isinstance(body.get("kinds"), dict):
             set_push_kinds(db, body["kinds"])
         return {"ok": True, "kinds": push_kinds(db)}
@@ -3363,31 +3195,14 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         token = str((await request.json()).get("token") or "").strip().lower()
         return {"sent": await apns.refresh(db, {"clear": True}, skip=token)}
 
-    @app.post("/api/push/all-clear")
-    async def push_all_clear(request: Request):
-        """Sent by a device that just reached zero: if the others were last told about something,
-        replace that notification on them with a quiet "All caught up" (only with the setting on)."""
-        body = await request.json()
-        endpoint = str(body.get("endpoint") or body.get("device") or "")
-        if db.get_kv("push_clear_others") != "1" or (db.get_kv("push_last_badge") or "0") == "0":
-            return {"sent": 0}
-        if badge_count():
-            return {"sent": 0}
-        db.set_kv("push_last_badge", "0")
-        # Web Push only: the app's devices clear themselves (badge_loop).
-        sent = await push_send(db, {"title": "All caught up", "body": "Nothing to review or fix.", "badge": 0,
-                                    "url": "/", "quiet": True}, push_subject(), skip=endpoint)
-        return {"sent": sent}
-
     @app.post("/api/push/test")
     async def push_test():
         n = badge_count()
-        db.set_kv("push_last_badge", str(n))
         sent = await notify({"title": "Notifications are on",
                              "body": f"{n} to review or fix. New transactions will show up here.",
                              "badge": n, "url": "/"})
         if not sent:
-            raise HTTPException(400, "No device accepted the test. Turn notifications on from the installed app.")
+            raise HTTPException(400, "No device accepted the test. Turn notifications on in the app.")
         return {"ok": True, "sent": sent}
 
     @app.post("/api/sync")

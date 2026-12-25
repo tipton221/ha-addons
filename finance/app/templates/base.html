@@ -6,102 +6,17 @@
   <meta name="robots" content="noindex, nofollow">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#07080b">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>{% block title %}Finance{% endblock %}</title>
-  <meta name="apple-mobile-web-app-title" content="Finance">
   <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
   <link rel="icon" href="/static/icons/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
   <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
-  {% if nav is defined %}<link rel="stylesheet" href="/colors.css">{% endif %}
   {% block head %}{% endblock %}
-  {% if nav is defined %}<script src="/static/start.js?v={{ asset_v }}"></script>{% endif %}
   <script src="/static/app.js?v={{ asset_v }}" defer></script>
 </head>
 <body data-page="{% block page %}{% endblock %}">
   <main class="wrap">
-    {% if nav is defined %}
-    <nav class="tabbar" aria-label="Sections">
-      <a href="/" {% if nav == "inbox" %}aria-current="page"{% endif %}>{% if nav == "inbox" %}<span class="tab-pill" aria-hidden="true"></span>{% endif %}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
-        <span>Inbox</span>{% set waiting = inbox_count() %}<span class="tab-badge" id="tab-badge" aria-label="{{ waiting }} to review"{% if not waiting %} hidden{% endif %}>{{ waiting }}</span></a>
-      <a href="/bills" {% if nav == "bills" %}aria-current="page"{% endif %}>{% if nav == "bills" %}<span class="tab-pill" aria-hidden="true"></span>{% endif %}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="3"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
-        <span>Bills</span></a>
-      <a href="/insights" {% if nav == "insights" %}aria-current="page"{% endif %}>{% if nav == "insights" %}<span class="tab-pill" aria-hidden="true"></span>{% endif %}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 6-7"/></svg>
-        <span>Insights</span></a>
-      <a href="/accounts" {% if nav == "accounts" %}aria-current="page"{% endif %}>{% if nav == "accounts" %}<span class="tab-pill" aria-hidden="true"></span>{% endif %}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10h18L12 4 3 10z"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 21h18"/></svg>
-        <span>Accounts</span>{% set issues = account_issues() %}<span class="tab-badge" id="tab-badge-accounts" aria-label="{{ issues }} to fix"{% if not issues %} hidden{% endif %}>{{ issues }}</span></a>
-      <a href="/search" {% if nav == "search" %}aria-current="page"{% endif %}>{% if nav == "search" %}<span class="tab-pill" aria-hidden="true"></span>{% endif %}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-        <span>Search</span></a>
-    </nav>
-    {% endif %}
     {% block content %}{% endblock %}
   </main>
-  {% if nav is defined %}
-  <div class="scrim" id="scrim"></div>
-  <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
-    <div class="grabber"></div>
-    <div class="sheet-head">
-      <img class="sheet-logo" id="sheet-logo" alt="" referrerpolicy="no-referrer" hidden>
-      <span class="amount" id="sheet-amount"></span>
-      <div class="sub" id="sheet-sub"></div>
-    </div>
-    <form id="sheet-form" autocomplete="off">
-      <div class="group">
-        <div class="row name-row"><label for="sheet-merchant" id="sheet-title">Merchant</label><input id="sheet-merchant" name="merchant" maxlength="80" autocomplete="off" autocapitalize="words" role="combobox" aria-autocomplete="list" aria-controls="name-suggest" aria-expanded="false"></div>
-        <ul class="suggest" id="name-suggest" role="listbox" hidden></ul>
-        <div class="row"><label for="sheet-category">Category</label><select id="sheet-category" name="category_id"></select></div>
-        <div class="row tip-row">
-          <label for="sheet-tip">Tip</label>
-          <div class="tip-inputs">
-            <span class="unit">$</span><input id="sheet-tip" name="tip" type="text" inputmode="numeric" class="money" placeholder="0.00" aria-label="Tip in dollars">
-            <span class="tip-or">or</span>
-            <input id="sheet-tip-pct" name="tip_pct" type="text" inputmode="decimal" placeholder="0" maxlength="5" aria-label="Tip percent"><span class="unit">%</span>
-          </div>
-        </div>
-      </div>
-      <p class="hint" id="sheet-tip-hint" hidden></p>
-      <p class="section-label">Apply name and category to</p>
-      <div class="scope" role="radiogroup" aria-label="Apply name and category to">
-        <label><input type="radio" name="scope" value="this" checked><span>Just this one</span></label>
-        <label><input type="radio" name="scope" value="merchant"><span>All from this merchant</span></label>
-      </div>
-      <p class="hint" id="sheet-hint"></p>
-      <div class="similar" id="sheet-similar" hidden>
-        <p class="section-label">Also rename similar merchants?</p>
-        <div class="group similar-list" id="sheet-similar-list"></div>
-        <p class="hint" id="sheet-similar-sum"></p>
-      </div>
-      <p class="section-label">Recurring</p>
-      <div class="group">
-        <div class="row"><label for="sheet-bill">Bill or income</label><select id="sheet-bill" name="bill_id"></select></div>
-      </div>
-      <p class="section-label"><label for="sheet-note">Note</label></p>
-      <div class="group note-group">
-        <textarea id="sheet-note" name="note" maxlength="500" placeholder="Add a note"></textarea>
-      </div>
-      <div id="sheet-details" hidden>
-        <p class="section-label">Details</p>
-        <div class="group details" id="sheet-details-list"></div>
-      </div>
-      <p class="hint" id="sheet-bank"></p>
-      <div class="sheet-actions">
-        <button type="button" id="sheet-cancel">Cancel</button>
-        <button type="submit" class="primary">Save</button>
-      </div>
-    </form>
-  </section>
-  <section class="sheet" id="edit-sheet" role="dialog" aria-modal="true" hidden>
-    <div class="grabber"></div>
-    <div id="edit-body"></div>
-  </section>
-  <div class="toast" id="toast" role="status"></div>
-  {% endif %}
 </body>
 </html>

@@ -1,4 +1,4 @@
-"""Apple Push Notification service (APNs) for the native Finance app, next to Web Push (push.py).
+"""Apple Push Notification service (APNs) for the Finance app. What the messages say is in push.py.
 
 The app registers its device token with the server (/api/apns/register). Notifications go to
 Apple's HTTP/2 API, signed with a token made from the developer account's .p8 key, which lives
@@ -52,7 +52,7 @@ class APNs:
 
     @staticmethod
     def payload(message: dict) -> dict:
-        """The same message Web Push gets, in Apple's format. New purchases share one thread, and the app
+        """A message in Apple's format. New purchases share one thread, and the app
         clears that one when everything is reviewed; each kind of reminder has its own."""
         quiet = bool(message.get("quiet"))
         aps: dict = {

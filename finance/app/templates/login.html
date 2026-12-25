@@ -11,7 +11,8 @@
     <p class="muted small">On a device that's signed in, open Settings and choose "Sign In on Another Device". Enter the code it shows.</p>
     <form id="code-form" autocomplete="off">
       <input id="signin-code" name="code" type="text" required placeholder="ABCD-EFGH" maxlength="12"
-             autocapitalize="characters" autocorrect="off" spellcheck="false" aria-label="Sign-in code">
+             autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true"
+             aria-label="Sign-in code">
       <button type="submit" class="primary">Sign in</button>
     </form>
     <p id="code-msg" class="msg error" role="status"></p>
