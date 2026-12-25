@@ -19,6 +19,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -36,15 +37,15 @@ from .loans import loans
 from .answers import Answers
 from .apns import APNs
 from .push import after_sync_message, kinds as push_kinds, send as push_send, set_kinds as set_push_kinds, vapid_keys
-from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
+from .bills import CADENCES, has_key, CadenceLabels, cadence_text, make_cadence, pay_days, step_months, bill_status, coverage, detect, new_candidates, normalize, save_detected
 from .insights import (KIND_LABELS, KIND_PILLS, KINDS, fmt, is_liability, MANUAL_DEBTS, MANUAL_KINDS, monthly, net_worth, observations, unusual,
-                       spending_rows)
+                       spending_rows, add_up)
 from .ledger import (COLORS, categories, category_counts, colors_css, group_by_date, list_transactions, merchant_key, pair_transfers, resolve,
                      seed_categories, set_merchant_rule, valid_color, TRANSFER_CATEGORY)
 from . import ask as plain_search, credits as card_credits, reviews as month_reviews
 from .claude import MODEL_NAME, MONTHLY_LIMIT, Claude
 from .refunds import DEFAULT_DAYS as REFUND_DAYS, check_refunds, refund_line
-from .sync import drop_unsynced_pending, merge_pending, posted_candidates, refresh_accounts, sync_all
+from .sync import drop_unsynced_pending, forget_item, merge_pending, posted_candidates, refresh_accounts, sync_all
 from .webhooks import Verifier, read_body
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -453,9 +454,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     templates.env.globals["category"] = category
     templates.env.filters["shortdate"] = shortdate
     templates.env.globals["cadence_label"] = CadenceLabels()
-    # For the form: a stored schedule as (choice, N) — a named one, or every N months or years.
+    # For the form: a stored schedule as (choice, N): a named one, or every N months or years.
     def cadence_parts(c):
-        return ((c, "") if c in CADENCES or not c else
+        return ((c, "") if c in CADENCES or not c else ("semimonthly", "") if pay_days(c) else
                 ("years", step_months(c) // 12) if step_months(c) % 12 == 0 else ("months", step_months(c)))
     templates.env.globals["cadence_parts"] = cadence_parts
 
@@ -1469,7 +1470,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         rows = [r for r in list_transactions(db, limit=0) if r.get("bill_id") is None and has_key(b, merchant_key(r))]
         ids = [t["id"] for t in resolve(db, rows) if t.get("bill") and t["bill"]["id"] == bill_id]
         when = b["price_change"]["date"]
-        latest = [r["id"] for r in rows if r["date"] == when and abs(abs(r["amount"]) - new) < 0.005]
+        latest = [r["id"] for r in rows if r["date"] == when and abs(abs(r["amount"]) - new) < 0.005
+                  and b["owners"].get(r["id"], bill_id) == bill_id]
         with db.connect() as conn:
             conn.executemany("UPDATE transactions SET bill_id=? WHERE source='plaid' AND id=?",
                              [(bill_id, i) for i in dict.fromkeys(ids + latest)])
@@ -1507,13 +1509,13 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         short = [late or f"{'By' if b.get('window_opens') else 'Next'} {shortdate(due.isoformat())}"] if due else []
         if not due and b["archived_on"]:
             short.append(f"Archived {shortdate(b['archived_on'])}")
-        if b["cadence"] not in ("monthly", "biweekly"):
+        if step_months(b["cadence"]) > 1:
             short.append(cadence)
         if account:
             short.append(account["pill"])
         return {
             "next": due.isoformat() if due else None, "line": " · ".join(short),
-            "monthly": b["cadence"] in ("monthly", "biweekly"),
+            "monthly": step_months(b["cadence"]) == 1,
             "last": f"{shortdate(b['last_date'])} · {money(b['last_amount'])}" if b.get("last_date") else None,
             "id": b["id"], "name": b["name"], "kind": b["kind"], "color": hex_color(b.get("color"), "green" if income else "purple"),
             "color_name": valid_color(b.get("color"), "green" if income else "purple"),
@@ -1524,8 +1526,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             "archived": bool(b["archived_on"]),
             "form": {  # what the editor starts with
                 "kind": b["kind"], "name": b["name"], "amount": round(b["amount"] or 0, 2), "cadence": choice,
-                "every": every or None, "due_day": b.get("due_day"), "match": b.get("match") or "",
-                "next_due": b.get("next_due_override"), "account_id": b.get("account_choice") or "",
+                "every": every or None, "days": pay_days(b["cadence"]), "due_day": b.get("due_day"), "match": b.get("match") or "",
+                "next_due": b["picked"], "account_id": b.get("account_choice") or "",
                 "auto_account": (labels.get(b.get("auto_account_id") or "") or {}).get("label"),
                 "varies": bool(b.get("varies")), "window_months": b.get("window_months"),
                 "is_payday": bool(b.get("is_payday")), "active": bool(b["active"]),
@@ -1608,9 +1610,9 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             # What all bills average a month, split into the monthly ones and the rest.
             "summary": {"average": money(monthly_total),
                         "monthly": money(sum(b["monthly_equivalent"] for b in counted_bills
-                                             if b["cadence"] in ("monthly", "biweekly"))),
+                                             if step_months(b["cadence"]) == 1)),
                         "other": money(sum(b["monthly_equivalent"] for b in counted_bills
-                                           if b["cadence"] not in ("monthly", "biweekly")))},
+                                           if step_months(b["cadence"]) > 1))},
             # Every bill and income by its next date, with the totals of those next payments (as the Inbox had).
             "scheduled": {"ids": [b["id"] for b in sorted(upcoming, key=lambda b: b["next_due"]) if b.get("next_due")],
                           "count": len(upcoming), "out": f"-{money(going_out)}",
@@ -1675,7 +1677,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                 "name": str(body["name"]).strip()[:80],
                 "match": normalize(str(body.get("match") or body["name"])),
                 "amount": round(abs(num(body.get("amount"))), 2),
-                "cadence": make_cadence(str(body.get("cadence") or ""), body.get("every")),
+                "cadence": make_cadence(str(body.get("cadence") or ""), body.get("every"),
+                                        sorted({int(d) for d in body.get("days") or ()})),
                 "due_day": int(body["due_day"]) if body.get("due_day") else None,
                 "next_due_override": str(date.fromisoformat(body["next_due"])) if body.get("next_due") else None,
                 "active": 1 if body.get("active", True) else 0,
@@ -1690,6 +1693,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             raise HTTPException(400, "Name and amount are required; dates use YYYY-MM-DD")
         if not out["name"] or not out["match"] or (out["due_day"] is not None and not 1 <= out["due_day"] <= 31):
             raise HTTPException(400, "Check the name and day of month")
+        if (days := pay_days(out["cadence"])) and (len(days) != 2 or not 1 <= days[0] < days[1] <= 31):
+            raise HTTPException(400, "Choose two different days of the month")
         if out["account_id"] and out["account_id"] not in {a["account_id"] for a in plaid_accounts()}:
             raise HTTPException(400, "Unknown account")
         if not out["varies"] and out["amount"] <= 0:
@@ -1707,16 +1712,26 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     async def save_bill(request: Request):
         body = await request.json()
         f = bill_fields(body)
+        f["moved_after"] = None
+        old = next((b for b in bill_status(db, today()) if b["id"] == int(body["id"])), None) if body.get("id") else None
+        if old:
+            if pay_days(f["cadence"]) and not body.get("days"):
+                f["cadence"] = old["cadence"] if pay_days(old["cadence"]) else f["cadence"]
+            picked = f["next_due_override"]
+            if picked in (old["picked"], old["next_due_override"]):  # not a new date
+                f["next_due_override"], f["moved_after"] = old["next_due_override"], old["moved_after"]
+            elif picked:
+                f["moved_after"] = old["last_date"]
         with db.connect() as conn:
             if body.get("id"):
                 bill_id = int(body["id"])
-                conn.execute("UPDATE bills SET name=?, match=?, amount=?, cadence=?, due_day=?, next_due_override=?, "
-                             "active=?, color=?, varies=?, account_id=?, kind=?, is_payday=?, window_months=? WHERE id=?",
+                conn.execute("UPDATE bills SET name=?, match=?, amount=?, cadence=?, due_day=?, next_due_override=?, active=?, "
+                             "color=?, varies=?, account_id=?, kind=?, is_payday=?, window_months=?, moved_after=? WHERE id=?",
                              (*f.values(), bill_id))
             else:
                 bill_id = conn.execute(
                     "INSERT INTO bills (name, match, amount, cadence, due_day, next_due_override, active, color, "
-                    "varies, account_id, kind, is_payday, window_months) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "varies, account_id, kind, is_payday, window_months, moved_after) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     tuple(f.values())).lastrowid
             if f["is_payday"]:  # only one paycheck sets paydays
                 conn.execute("UPDATE bills SET is_payday=0 WHERE id != ?", (bill_id,))
@@ -2169,7 +2184,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                                      if new and a["id"] not in balances else None,
                              "periods": lines, "table": table, "hint": hint, "holdings": holdings, "activity": activity})
         return {"value": money(inv["value"]), "periods": periods, "totals": totals,
-                "chart": inv["chart"], "starts": [{"period": k, "day": v} for k, v in inv["starts"].items()],
+                "chart": [{**p, "put_in": inv["put_in"].get(p["d"])} for p in inv["chart"]],
+                "starts": [{"period": k, "day": v} for k, v in inv["starts"].items()],
                 "accounts": accounts}
 
     def activity_name(t: dict) -> str | None:
@@ -2265,6 +2281,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                             "discharge itself comes after you apply. Recalculate when your payment changes at recertification.")
                 elif not p["left"]:
                     note = {"text": "All 120 done: apply for forgiveness", "up": True}
+                if p["left"] and not p["dated"]:
+                    note = {"text": "Add the count's date, so that later payments are added to it", "up": False}
             elif l.get("payoff") or "paid_pct" in l:
                 if "paid_pct" in l:
                     progress = {"pslf": False, "left": f"{round(l['paid_pct'])}%", "right": "paid off",
@@ -2291,15 +2309,20 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             recert = None
             if l.get("recert"):
                 days = l["recert_days"]
-                recert = {"text": f"Recertify by {shortdate(l['recert'])}" + (f" · {days} days" if days >= 0 else ""),
-                          "soon": days < 60}
+                when = "overdue" if days < 0 else "today" if days == 0 else "1 day" if days == 1 else f"{days} days"
+                recert = {"text": f"Recertify by {shortdate(l['recert'])} · {when}", "soon": days < 60, "overdue": days < 0}
+            if not l["balance"]:  # nothing to project: it's paid off, or its only balance was removed
+                ends, stats, summary, hint = None, [], [], None
+                if l["known"]:
+                    note, recert = {"text": "Nothing left to pay", "up": True}, None
             out.append({
-                "id": l["id"], "name": l["name"], "balance": money(l["balance"]), "meta": meta,
+                # Amounts owed are negative everywhere.
+                "id": l["id"], "name": l["name"], "balance": money(-l["balance"]) if l["known"] else "No balance", "meta": meta,
                 "progress": progress, "ends": ends, "stats": stats, "note": note, "recert": recert, "summary": summary, "hint": hint,
                 "form": {"plaid": l["source"] == "plaid", "balance": l["balance"], "rate": l["rate"],
                          "payment": l["payment"], "original": l["original"], "bill_id": l["bill_id"],
                          "pslf": l["pslf"], "pslf_count": p["base"] if p else None,
-                         "pslf_as_of": p["as_of"] if p else None, "recert": l.get("recert")},
+                         "pslf_as_of": p["as_of"] if p and p["dated"] else None, "recert": l.get("recert")},
                 "months": [{"month": m["month"], "label": m["label"], "counts": m["counts"],
                             "detail": f"{money(m['amount'])} · " + ", ".join(shortdate(d) for d in m["days"])}
                            for m in (p["months"] if p else [])],
@@ -2309,7 +2332,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
     def networth_accounts_json(nw: dict, balances: dict, tracked: set) -> list:
         out = []
         for a in nw["accounts"]:
-            hist = balances.get(a["id"])
+            hist, owed = balances.get(a["id"]), a["manual"] and a["debt"]   # a debt is typed as a positive amount
             if a["manual"]:
                 sub = f"{a['kind']} · entered by hand" + (f" {shortdate(hist[0]['day'])}" if hist else "")
             elif a["source"] == "manual":
@@ -2334,7 +2357,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                         "value": money(a["value"]) if a["value"] is not None else "No balance",
                         "editable": a["editable"], "manual": a["manual"], "kind": a["subtype"],
                         "tracked": a["id"] in tracked, "hint": hint,
-                        "history": [{"day": h["day"], "label": shortdate(h["day"]), "balance": money(h["balance"]),
+                        "history": [{"day": h["day"], "label": shortdate(h["day"]),
+                                     "balance": money(-abs(h["balance"]) if owed else h["balance"]),
                                      "flow": f"{money(h['flow'])} in" if h["flow"] else None} for h in (hist or [])[:24]]})
         return out
 
@@ -2567,6 +2591,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         d = insights_data(now)
         nw, flow, cats, inv = d["nw"], d["flow"], d["cats"], d["inv"]
         today_s = now.isoformat()
+
+        def receipt_json(b, spent):
+            """A category's merchants, adding up to its total as the tile shows it: with cents under $100."""
+            top, others = [s["amount"] for s in b["top"]], b["others"]
+            left, cents = others["amount"] if others else 0, 2
+            if abs(spent) >= 100:
+                (top, left), cents = add_up(top, spent, left), 0
+
+            def text(v):
+                return ("-" if v < 0 else "") + f"${abs(v):,.{cents}f}"
+            return {"top": [{**s, "amount": text(v)} for s, v in zip(b["top"], top)],
+                    # The app says "2 others", unless money paid back is part of it.
+                    "others": {"count": others["count"], "amount": text(left),
+                               "label": "Everything else" if others["refund"] else None} if left else None}
+
         def tile_json(n):
             return {"tone": n["tone"], "badge": n["badge"], "label": n["label"], "value": n["value"], "detail": n["detail"],
                     "text": bool(n.get("text")),
@@ -2575,10 +2614,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                     "category": cats[n["cat"]]["name"] if n.get("cat") in cats else None,
                     "spent": n.get("spent"), "usual": n.get("usual"),
                     "usual_text": fmt(n["usual"]) if n.get("usual") is not None else None, "why": n.get("why"),
-                    "breakdown": {
-                        "top": [{**s, "amount": f"${s['amount']:,.0f}"} for s in b["top"]],
-                        "others": {**b["others"], "amount": f"${b['others']['amount']:,.0f}"} if b["others"] else None,
-                    } if (b := n.get("breakdown")) else None}
+                    "breakdown": receipt_json(b, n["spent"]) if (b := n.get("breakdown")) else None}
         tiles = [tile_json(n) for n in observations(flow, cats, now)]
         shown = range(max(0, len(flow) - 12), len(flow))
         odd = {flow[i]["m"]: [tile_json(n) for n in unusual(flow, i, cats)] for i in shown}
@@ -2632,14 +2668,15 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
 
         def signed(v):
             return ("+" if v >= 0 else "-") + f"${abs(v):,.0f}"
+        changes, other = add_up([x["change"] for x in r["reasons"]], r["change"], r["other"])
         compared = (f"{month_reviews.dollars(abs(r['change']))} {'more' if r['change'] >= 0 else 'less'} than usual"
                     + (f" by {calendar.month_name[int(m[5:])]} {int(r['day'][8:])}" if r["partial"] else ""))
         return {"headline": r["headline"], "compared": compared, "over": r["change"] >= 0,
                 "basis": f"Usual is {month_reviews.dollars(r['usual'])}, a typical month out of the {r['months']} before it"
                          + (", up to the same day" if r["partial"] else ""),
-                "reasons": [{"title": x["title"], "text": x["text"], "change": signed(x["change"]), "over": x["change"] >= 0}
-                            for x in r["reasons"]],
-                "other": signed(r["other"]) if abs(r["other"]) >= 1 else None, "other_why": r.get("other_why") or None,
+                "reasons": [{"title": x["title"], "text": x["text"], "change": signed(v), "over": x["change"] >= 0}
+                            for x, v in zip(r["reasons"], changes)],
+                "other": signed(other) if other else None, "other_why": r.get("other_why") or None,
                 "total": signed(r["change"]), "watch": r["watch"] if recent else [], "partial": r["partial"]}
 
     @app.post("/api/insights/note")
@@ -2776,6 +2813,7 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         rate, payment = opt_num("rate", "interest rate"), opt_num("payment", "monthly payment")
         original = opt_num("original", "original amount")
         pslf = 1 if body.get("pslf") else 0
+        as_of = opt_day("pslf_as_of") if pslf else None
         count = opt_num("pslf_count", "qualifying payment count")
         if count is not None and not 0 <= count <= 120:
             raise HTTPException(400, "Qualifying payments are between 0 and 120")
@@ -2791,13 +2829,19 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
                              "VALUES (?, 'manual', ?, 'liability', 'loan', 'USD')", (aid, name))
             elif not conn.execute("SELECT 1 FROM accounts WHERE account_id=?", (aid,)).fetchone():
                 raise HTTPException(404, "Account not found")
+            if pslf and not as_of:
+                # A count without a date is from the day it's entered, so that later payments are added to it. The same
+                # count saved again keeps the date it had.
+                had = conn.execute("SELECT pslf_as_of FROM loans WHERE account_id=? AND pslf=1 AND pslf_count IS ?",
+                                   (aid, None if count is None else int(count))).fetchone()
+                as_of = had["pslf_as_of"] if had else today().isoformat()
             conn.execute(
                 "INSERT INTO loans (account_id, rate, payment, bill_id, pslf, pslf_count, pslf_as_of, recert, original) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET rate=excluded.rate, "
                 "payment=excluded.payment, bill_id=excluded.bill_id, pslf=excluded.pslf, pslf_count=excluded.pslf_count, "
                 "pslf_as_of=excluded.pslf_as_of, recert=excluded.recert, original=excluded.original",
                 (aid, rate, payment, bill, pslf, int(count) if count is not None and pslf else None,
-                 opt_day("pslf_as_of") if pslf else None, opt_day("recert") if pslf else None, original))
+                 as_of, opt_day("recert") if pslf else None, original))
         months = body.get("months") or {}
         with db.connect() as conn:
             for m, counts in months.items():
@@ -2952,6 +2996,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             access_token, item_id = await p.exchange(body["public_token"])
         except PlaidError as e:
             raise HTTPException(502, f"Plaid: {e}")
+        except httpx.HTTPError as e:
+            raise HTTPException(502, "Plaid didn't answer. Try again in a minute.") from e
         with db.connect() as conn:
             only = bool(body.get("investments"))
             conn.execute(
@@ -2969,22 +3015,21 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
         """Remove a bank connection: Plaid forgets it and nothing syncs from it again. Its posted
         transactions stay. Its accounts are archived and left out of net worth, their balances are set to
         zero and their pending charges are dropped, since what no longer updates would keep counting in
-        what's left through payday."""
+        what's left through payday. Connected again later, the bank's accounts pick all of it up."""
         with db.connect() as conn:
-            row = conn.execute("SELECT access_token, institution FROM plaid_items WHERE item_id=?", (item_id,)).fetchone()
+            row = conn.execute("SELECT access_token, institution, institution_id FROM plaid_items WHERE item_id=?",
+                               (item_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Unknown connection")
         if plaid is not None:
             try:
-                await plaid.remove_item(row["access_token"])
+                await forget_item(plaid, row["access_token"])
             except PlaidError as e:
-                # Already gone at Plaid: finish removing it here. Anything else: keep it, so a
-                # connection Plaid still holds (and bills for) isn't forgotten.
-                if e.error_code not in ("ITEM_NOT_FOUND", "INVALID_ACCESS_TOKEN"):
-                    raise HTTPException(502, f"Plaid: {e}")
+                raise HTTPException(502, f"Plaid: {e}")
         with db.connect() as conn:
-            conn.execute("UPDATE accounts SET bank_name=?, visibility='archived', in_net_worth=0, "
-                         "current_balance=0, available_balance=0 WHERE item_id=?", (row["institution"], item_id))
+            conn.execute("UPDATE accounts SET bank_name=?, institution_id=?, was_visibility=visibility, "
+                         "was_in_net_worth=in_net_worth, visibility='archived', in_net_worth=0, current_balance=0, "
+                         "available_balance=0 WHERE item_id=?", (row["institution"], row["institution_id"], item_id))
             conn.execute("DELETE FROM plaid_items WHERE item_id=?", (item_id,))
             drop_unsynced_pending(conn)
         return {"ok": True}
@@ -2996,8 +3041,8 @@ def create_app(settings: Settings | None = None, plaid: Plaid | None = None,
             return
         try:
             await refresh_accounts(db, require_plaid(), dict(row))
-        except PlaidError as e:
-            log.warning("Could not load accounts for a new connection: %s", e)
+        except Exception as e:  # the connection is saved, and the sync that follows lists them
+            log.warning("Could not load accounts for a new connection: %r", e)
 
     @app.post("/api/plaid/updated")
     async def updated(request: Request):

@@ -1498,6 +1498,40 @@ def test_new_year_investments_json(tmp_path, monkeypatch):
         assert [t["period"] for t in inv["totals"]] == ["6m", "1y", "all"] and inv["value"] == "$13,000.00"
 
 
+def test_chart_tells_money_put_in_from_growth(tmp_path, monkeypatch):
+    """Each day on the chart has the money put in since a period's first day: the rest of its change is the gain,
+    which on the last day is the one the page shows."""
+    from app.investments import returns
+    db, app = new_year_accounts(tmp_path, monkeypatch)
+    with db.connect() as conn:
+        conn.execute("UPDATE manual_balances SET flow=800 WHERE day='2026-12-12'")
+        conn.execute("INSERT INTO investment_txns (id, account_id, date, name, amount, type, subtype) "
+                     "VALUES ('c', 'roth', '2026-12-29', 'Contribution', -250, 'cash', 'contribution')")
+    r = returns(db, D(2026, 12, 31))
+    year = [p for p in r["chart"] if p["d"] >= "2025-12-31"]
+    gains = {p["d"]: round(p["v"] - year[0]["v"] - r["put_in"][p["d"]]["ytd"], 2) for p in year}
+    # The plan grew by 2,000 up to July. The connected account's first balance (September 30) is no growth, and the
+    # $800 put in while nobody checked the plan shows with its next balance, not as a loss before it.
+    assert list(dict.fromkeys(gains.values())) == [0.0, 2000.0, 2200.0, 2550.0]
+    assert gains["2026-06-26"] == 0 and gains["2026-07-03"] == gains["2026-12-11"] == 2000 and gains["2026-12-18"] == 2200
+    assert r["put_in"]["2026-10-02"]["ytd"] == 5000 and r["totals"]["ytd"]["gain"] == 2550.0
+    # Over 3 months the plan's gain isn't known (its last balance is too old), so from its new one on nothing is said.
+    assert r["put_in"]["2026-12-11"]["3m"] == 0 and "3m" not in r["put_in"]["2026-12-18"]
+    insights_clock(monkeypatch, 2026, 12, 31)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        inv = c.get("/api/insights").json()["investments"]
+        last = inv["chart"][-1]
+        assert (last["d"], last["v"], last["put_in"]["ytd"]) == ("2026-12-31", 18600.0, 6050.0)
+        assert next(t for t in inv["totals"] if t["period"] == "ytd")["line"].startswith("+$2,550.00 ")
+        assert inv["chart"][0]["put_in"] == {"all": 0}
+        # No account's gain is known yet this year: a chart that stands still isn't a gain of $0.
+        with db.connect() as conn:
+            conn.execute("UPDATE accounts SET track_returns=0 WHERE account_id='roth'")
+        insights_clock(monkeypatch, 2027, 1, 2)
+        assert "ytd" not in c.get("/api/insights").json()["investments"]["chart"][-1]["put_in"]
+
+
 def test_one_balance_entered_by_hand_has_no_gain_yet(tmp_path, monkeypatch):
     from app.investments import returns
     db, app = client_with(tmp_path, monkeypatch, [], [])
@@ -1917,6 +1951,104 @@ def test_loans_pslf_count_and_projection(tmp_path, monkeypatch):
         assert jun_end == -round(expected, 2)
     assert project(10000, 6, 40)["months"] is None          # 40 a month never covers $50 of interest
     assert project(1200, 0, 100)["months"] == 12
+
+
+def study_loan(tmp_path, monkeypatch, months):
+    """A loan paid on the 7th of these months: (db, app, what saving it needs)."""
+    rows = [(f"p{m}", "chk", f"{m}-07", "LOAN SERVICER", "Loan Servicer", 250.0, 0, "LOAN_PAYMENTS", "X", 1) for m in months]
+    db, app = client_with(tmp_path, monkeypatch, rows, [("chk", "Checking", "depository", 0, 0)])
+    with db.connect() as conn:
+        conn.execute("INSERT INTO bills (name, match, amount, cadence, due_day) VALUES ('Loan servicer', 'loan servicer', 250, 'monthly', 7)")
+        bill = conn.execute("SELECT id FROM bills").fetchone()[0]
+    return db, app, {"rate": "4", "payment": "250", "bill_id": str(bill), "pslf": True, "pslf_count": "60"}
+
+
+def test_forgiveness_month_around_the_counts_date(tmp_path, monkeypatch):
+    """A count dated December 10 has the December 7 payment in it, so the next one is January's."""
+    from app.loans import loans
+    db, app, terms = study_loan(tmp_path, monkeypatch, ["2026-10", "2026-11", "2026-12"])
+    seed(db, [("extra", "chk", "2026-12-20", "LOAN SERVICER", "Loan Servicer", 250.0, 0, "LOAN_PAYMENTS", "X", 1)])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        c.post("/api/loans", json={"name": "Study", "balance": "20000", "day": "2026-12-10", "pslf_as_of": "2026-12-10", **terms}, headers=H)
+    for day in (D(2026, 12, 10), D(2026, 12, 24), D(2027, 1, 2)):
+        p = loans(db, day)[0]["pslf_info"]
+        # Paying December twice doesn't add it a second time.
+        assert (p["count"], p["left"], p["last_month"]) == (60, 60, "2031-12"), day
+    seed(db, [("jan", "chk", "2027-01-07", "LOAN SERVICER", "Loan Servicer", 250.0, 0, "LOAN_PAYMENTS", "X", 1)])
+    p = loans(db, D(2027, 1, 9))[0]["pslf_info"]
+    assert (p["count"], p["left"], p["last_month"]) == (61, 59, "2031-12")
+
+
+def test_a_count_without_a_date_is_from_the_day_it_was_entered(tmp_path, monkeypatch):
+    db, app, terms = study_loan(tmp_path, monkeypatch, ["2026-10", "2026-11"])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+
+        def study():
+            return next(l for l in c.get("/api/insights").json()["loans"] if l["id"] == aid)
+        insights_clock(monkeypatch, 2026, 11, 20)
+        aid = c.post("/api/loans", json={"name": "Study", "balance": "20000", **terms}, headers=H).json()["id"]
+        assert study()["progress"]["left"] == "60" and study()["form"]["pslf_as_of"] == "2026-11-20"
+        seed(db, [("dec", "chk", "2026-12-07", "LOAN SERVICER", "Loan Servicer", 250.0, 0, "LOAN_PAYMENTS", "X", 1)])
+        insights_clock(monkeypatch, 2026, 12, 15)
+        assert study()["progress"]["left"] == "61"
+        # Saving only a new rate keeps the date; a new count is from today.
+        c.post("/api/loans", json={**terms, "account_id": aid, "rate": "4.5", "pslf_as_of": ""}, headers=H)
+        assert study()["progress"]["left"] == "61" and study()["form"]["pslf_as_of"] == "2026-11-20"
+        c.post("/api/loans", json={**terms, "account_id": aid, "pslf_count": "62"}, headers=H)
+        assert study()["progress"]["left"] == "62" and study()["form"]["pslf_as_of"] == "2026-12-15"
+        assert study()["note"] is None
+        # One saved without a date before: it asks for the date until there is one.
+        with db.connect() as conn:
+            conn.execute("UPDATE loans SET pslf_as_of=NULL")
+        for _ in range(2):
+            assert study()["form"]["pslf_as_of"] is None and study()["note"]["text"].startswith("Add the count's date")
+            c.post("/api/loans", json={**terms, "account_id": aid, "pslf_count": "62", "rate": "5"}, headers=H)
+        c.post("/api/loans", json={**terms, "account_id": aid, "pslf_count": "62", "pslf_as_of": "2026-11-20"}, headers=H)
+        assert study()["progress"]["left"] == "63" and study()["note"] is None
+
+
+def test_recertification_says_how_long_and_when_it_is_overdue(tmp_path, monkeypatch):
+    db, app, terms = study_loan(tmp_path, monkeypatch, [])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        c.post("/api/loans", json={"name": "Study", "balance": "20000", "day": "2026-06-01", "pslf_as_of": "2026-06-01",
+                                   "recert": "2027-01-02", **terms}, headers=H)
+        for day, ending, soon, overdue in (((2026, 10, 1), "93 days", False, False), ((2026, 12, 24), "9 days", True, False),
+                                           ((2027, 1, 1), "1 day", True, False), ((2027, 1, 2), "today", True, False),
+                                           ((2027, 1, 3), "overdue", True, True)):
+            insights_clock(monkeypatch, *day)
+            r = c.get("/api/insights").json()["loans"][0]["recert"]
+            assert (r["text"].split(" · ")[1], r["soon"], r["overdue"]) == (ending, soon, overdue), day
+
+
+def test_a_loan_has_one_sign_and_can_be_paid_off(tmp_path, monkeypatch):
+    """Negative on Loans, in Net Worth and in the balances entered for it; at zero nothing is projected."""
+    db, app, terms = study_loan(tmp_path, monkeypatch, ["2026-05"])
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        aid = c.post("/api/loans", json={"name": "Study", "balance": "20,000", "pslf_as_of": "2026-06-01", "recert": "2026-06-01",
+                                         **terms}, headers=H).json()["id"]
+
+        def shown():
+            d = c.get("/api/insights").json()
+            loan, account = d["loans"][0], next(a for a in d["networth"]["accounts"] if a["id"] == aid)
+            return loan, account
+        loan, account = shown()
+        assert loan["balance"] == account["value"] == account["history"][0]["balance"] == "-$20,000.00"
+        assert loan["form"]["balance"] == 20000.0 and loan["ends"] and loan["stats"] and loan["recert"]
+        c.post("/api/balances", json={"account_id": aid, "balance": "0.00"}, headers=H)
+        loan, account = shown()
+        assert loan["balance"] == account["value"] == account["history"][0]["balance"] == "$0.00"
+        assert loan["ends"] is None and loan["stats"] == loan["summary"] == [] and loan["hint"] is None and loan["recert"] is None
+        assert loan["note"] == {"text": "Nothing left to pay", "up": True}
+        c.post("/api/balances/delete", json={"account_id": aid, "day": account["history"][0]["day"]}, headers=H)
+        loan, account = shown()
+        assert loan["balance"] == account["value"] == "No balance" and loan["ends"] is None and loan["note"] is None
+        # How much is paid off isn't known either.
+        c.post("/api/loans", json={"account_id": aid, "rate": "4", "payment": "250", "original": "30000"}, headers=H)
+        assert shown()[0]["progress"] is None
 
 
 def test_any_loan_shows_progress_and_payoff(tmp_path, monkeypatch):

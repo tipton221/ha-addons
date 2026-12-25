@@ -135,9 +135,9 @@ def account_series(db: Database, today: date) -> list[dict]:
             sign = -1 if debt else 1
             hist = Series([(d, sign * v) for d, v in history[aid]])
             yl = [ynab[y] for y in links.get(aid, []) if y in ynab]
-            # Worked backward from today's balance: each later transaction is undone.
-            now = sign * (a["current_balance"] or 0)
-            later = sorted(plaid_days[aid])
+            # Worked backward from the first saved balance (today's when none is): each later transaction is undone.
+            now = hist.values[0] if hist.first else sign * (a["current_balance"] or 0)
+            later = sorted((d, v) for d, v in plaid_days[aid] if d <= (hist.first or today_s))
             back_days = [d for d, _ in later]
             suffix, acc = [], 0.0
             for _, v in reversed(later):
@@ -398,14 +398,29 @@ def _drivers(m: dict, cid: str, spent: float) -> str:
 
 
 def _breakdown(m: dict, cid: str, spent: float) -> dict | None:
-    """Where a category's money went that month: its top merchants, and what the rest adds up to."""
-    shops = [s for s in m.get("shops", {}).get(cid) or [] if s[1] > 0]
-    if not shops:
+    """Where a category's money went that month: its top merchants, and what the rest adds up to. The rest is
+    below zero when the ones that paid money back (refund) come to more."""
+    shops = [s for s in m.get("shops", {}).get(cid) or [] if s[1]]
+    top = [s for s in shops if s[1] > 0][:5]
+    if not top:
         return None
-    top = shops[:5]
-    rest = round(spent - sum(s[1] for s in top), 2)
+    rest, others = round(spent - sum(s[1] for s in top), 2), shops[len(top):]
     return {"top": [{"name": n, "amount": a, "count": k} for n, a, k in top],
-            "others": {"count": len(shops) - len(top), "amount": rest} if len(shops) > len(top) and rest >= 0.5 else None}
+            "others": {"count": len(others), "amount": rest, "refund": any(s[1] < 0 for s in others)} if rest else None}
+
+
+def add_up(amounts: list[float], total: float, rest: float) -> tuple[list[int], int]:
+    """A receipt in whole dollars that adds up to its total as shown: the amounts, and what's left for the line
+    under them. With under 50 cents really left, the difference is rounding alone, and goes to the amounts that
+    were rounded the most."""
+    rows = [round(a) for a in amounts]
+    left = round(total) - sum(rows)
+    if abs(rest) >= 0.5:
+        return rows, left
+    step = 1 if left > 0 else -1
+    for i in sorted(range(len(rows)), key=lambda i: step * (rows[i] - amounts[i]))[:abs(left)]:
+        rows[i] += step
+    return rows, 0
 
 
 def _typical(before: list[dict], cid: str, early: bool = False) -> float:
@@ -521,7 +536,8 @@ def _extra_tile(done: list[dict], cats: dict[int, dict]) -> dict | None:
         if drops:
             diff, cid, spent, usual, cat = max(drops)
             return {"tone": "good", "badge": f"-{fmt(diff)} vs usual", "label": f"{cat['name']} in {calendar.month_name[mo]}",
-                    "value": fmt(spent), "detail": _about(usual, ""), "spent": round(spent, 2), "usual": round(usual, 2),
+                    "value": ("-" if spent < 0 else "") + fmt(spent), "detail": _about(usual, ""),
+                    "spent": round(spent, 2), "usual": round(usual, 2),
                     "breakdown": _breakdown(last, cid, spent), "cat": int(cid), "href": link(cid)}
     named = [(v, cid) for cid, v in last["cats"].items() if cid != "None" and cats.get(int(cid)) and v > 0]
     if named and last["spending"] > 0:

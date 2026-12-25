@@ -143,6 +143,14 @@ function finishLink(delay) {
   }, quiet ? 0 : delay);
 }
 
+// Nothing was connected, or saving it failed: the native app's see-through page closes on its own,
+// after a moment to read an error. False when this isn't that page.
+function closeLink(delay) {
+  if (!nativeApp() || !["link", "oauth"].includes(document.body.dataset.page)) return false;
+  setTimeout(() => window.webkit.messageHandlers.finance.postMessage({ link: "closed" }), delay);
+  return true;
+}
+
 function plaidHandler(token, extra) {
   return Plaid.create({
     token,
@@ -177,15 +185,14 @@ function plaidHandler(token, extra) {
         say(state.itemId ? "Updated. New accounts are listed now; their transactions follow in a few minutes."
                          : "Connected. Accounts are listed now; the first transactions can take a few minutes.");
         finishLink(1500);
-      } catch (e) { say(e.message, true); }
+      } catch (e) {
+        say(e.message, true);
+        closeLink(4000);
+      }
     },
     onExit: (err) => {
       if (err) say(err.display_message || err.error_message || "Bank connection was not completed.", true);
-      // The native app's sheet closes on its own (after a moment to read an error).
-      if (nativeApp() && ["link", "oauth"].includes(document.body.dataset.page)) {
-        setTimeout(() => window.webkit.messageHandlers.finance.postMessage({ link: "closed" }), err ? 4000 : 0);
-        return;
-      }
+      if (closeLink(err ? 4000 : 0)) return;
       if (document.body.dataset.page === "oauth") setTimeout(() => { location.href = "/"; }, 2500);
     },
   });
@@ -204,10 +211,7 @@ async function openLink(itemId, chooseAccounts, investments) {
     plaidHandler(link_token).open();
   } catch (e) {
     say(e.message, true);
-    // The native app's see-through Plaid page: let the app close it once the error has been read.
-    if (nativeApp() && document.body.dataset.page === "link") {
-      setTimeout(() => window.webkit.messageHandlers.finance.postMessage({ link: "closed" }), 4000);
-    }
+    closeLink(4000);
   }
 }
 

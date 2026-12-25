@@ -298,6 +298,31 @@ def test_review_reaches_the_app(tmp_path, monkeypatch):
     assert all(x["review"] is None for x in c.get("/api/insights").json()["months"])
 
 
+def test_receipt_adds_up_to_its_total(tmp_path, monkeypatch):
+    """The reasons and "Everything else" make the total as they're shown. Each used to be rounded by itself, which
+    was often $1 off."""
+    c = TestClient(signed_in_client(tmp_path, monkeypatch))
+    c.cookies.set("finance_session", "tok")
+    db = Database(tmp_path / "finance.db")
+    history(db)
+    _, _, r = review_of(db, "2026-10", date(2026, 11, 20))
+
+    def receipt(changes, other):
+        made_up = {"reasons": [{"title": "Reason", "text": "", "change": v} for v in changes], "other": other,
+                   "change": round(sum(changes) + other, 2), "sig": "x", "day": "2026-11-20", "note": "{}"}
+        db.set_kv("month_reviews", json.dumps({"2026-10": r | made_up}))
+        v = next(x for x in c.get("/api/insights").json()["months"] if x["m"] == "2026-10")["review"]
+        lines = [x["change"] for x in v["reasons"]] + ([v["other"]] if v["other"] else [])
+        assert sum(int(x.replace("$", "").replace(",", "")) for x in lines) == int(v["total"].replace("$", "").replace(",", ""))
+        return v["total"], lines
+    assert receipt([-731.42, -171.55, 131.31], 40.2) == ("-$731", ["-$731", "-$172", "+$131", "+$41"])
+    # Money back: the reasons come to more than the total.
+    assert receipt([900.4, 299.7], -460.3) == ("+$740", ["+$900", "+$300", "-$460"])
+    # Nothing is left over, so the dollar lost in rounding goes to the reason that was rounded the most.
+    assert receipt([120.4, 110.45, 109.35], 0.0) == ("+$340", ["+$120", "+$111", "+$109"])
+    assert receipt([-1200.6, -110.55], 0.0) == ("-$1,311", ["-$1,201", "-$110"])
+
+
 def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch):
     import time
 

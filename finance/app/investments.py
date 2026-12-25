@@ -242,6 +242,7 @@ def returns(db: Database, today: date) -> dict:
                  "periods": {}, "holdings": holdings.get(a["id"], []), "first": first.isoformat(),
                  "activity": activity.get(a["id"], [])}
         rows.append((a, a_out))
+    measured = defaultdict(list)   # the accounts whose gain is known in a period, each with its flows
     for key, _label in PERIODS:
         start = period_start(key, today) if key != "all" else (first_any - timedelta(days=1) if first_any else None)
         if start is None:
@@ -249,10 +250,9 @@ def returns(db: Database, today: date) -> dict:
         t_v0 = t_v1 = 0.0
         t_cash: list[tuple[str, float]] = []
         partial = False
-        measured = 0
         for a, a_out in rows:
             s = start.isoformat()
-            entries = a.get("entries")
+            entries = a.get("entries") or []
             if entries:
                 before = [d for d in entries if d <= s]
                 after = [d for d in entries if s < d <= end_s]
@@ -279,11 +279,12 @@ def returns(db: Database, today: date) -> dict:
             gain, pct = dietz(v0, v1, in_period, date.fromisoformat(since) - timedelta(days=1) if since else start, today)
             a_out["periods"][key] = {"gain": gain, "pct": pct, "since": since,
                                      "put_in": round(sum(f for d, f in in_period if d != since), 2)}
-            measured += 1
+            # Money put into one entered by hand shows with the next balance entered.
+            measured[key].append((a, [(next((e for e in entries if e >= d), d), f) for d, f in in_period]))
             t_v0 += v0
             t_v1 += v1
             t_cash += in_period
-        if measured:   # no total when no account's gain is known
+        if measured[key]:   # no total when no account's gain is known
             gain, pct = dietz(t_v0, t_v1, t_cash, start, today)
             totals[key] = {"gain": gain, "pct": pct, "value": round(t_v1, 2), "partial": partial}
     # Total balance week by week, on the day each period starts, and today, for the chart.
@@ -296,8 +297,20 @@ def returns(db: Database, today: date) -> dict:
             if any(v is not None for v in vals):
                 chart.append({"d": day.isoformat(), "v": round(sum(v for v in vals if v is not None), 2)})
     starts = {key: (period_start(key, today).isoformat() if key != "all" else "") for key, _ in PERIODS}
+    # Money put in from a period's first day on the chart up to each later day, by day and period, so that it isn't
+    # taken for growth: the rest of the change is the gain. Not for a day when the chart moved for another reason,
+    # such as an account whose gain isn't known.
+    put_in = defaultdict(dict)
+    for key in totals:
+        first = None
+        for p in (p for p in chart if p["d"] >= starts[key]):
+            held = sum(a["value"](p["d"])[0] or 0.0 for a, _ in measured[key])
+            first = first or (p, held)
+            if abs(p["v"] - first[0]["v"] - (held - first[1])) < 0.05:
+                put_in[p["d"]][key] = round(sum(f for _, moves in measured[key] for d, f in moves
+                                                if first[0]["d"] < d <= p["d"]), 2)
     return {"accounts": [r for _, r in rows], "totals": totals, "periods": PERIODS, "chart": chart, "starts": starts,
-            "value": round(sum(r["value"] for _, r in rows), 2)}
+            "put_in": put_in, "value": round(sum(r["value"] for _, r in rows), 2)}
 
 
 # ---------------------------------------------------------------- contribution limits

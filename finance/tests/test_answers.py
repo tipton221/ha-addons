@@ -304,13 +304,65 @@ def test_no_bank_answering_is_an_error(tmp_path):
 def test_outlier_lists_its_merchants(tmp_path):
     from app.insights import _breakdown
     m = {"shops": {"4": [("Sofa Store", 500.0, 1), ("Lamp Works", 90.0, 3), ("Book Barn", 20.0, 2), ("Pine Rugs", 10.0, 1),
-                         ("Tin Cup", 9.0, 1), ("Paper Shop", 6.0, 1), ("Yarn Co", 4.0, 1), ("Returned Chair", -30.0, 1)]}}
+                         ("Tin Cup", 9.0, 1), ("Paper Shop", 6.0, 1), ("Yarn Co", 4.0, 1)]}}
     b = _breakdown(m, "4", 639.0)
     assert [(t["name"], t["count"]) for t in b["top"]] == [("Sofa Store", 1), ("Lamp Works", 3), ("Book Barn", 2), ("Pine Rugs", 1), ("Tin Cup", 1)]
-    assert b["others"] == {"count": 2, "amount": 10.0} and _breakdown(m, "4", 609.0)["others"] is None
+    assert b["others"] == {"count": 2, "amount": 10.0, "refund": False}
+    m["shops"]["4"].append(("Returned Chair", -30.0, 1))  # money back makes the total less than what's listed
+    assert _breakdown(m, "4", 609.0)["others"] == {"count": 3, "amount": -20.0, "refund": True}
     m["shops"]["4"] = m["shops"]["4"][:5]  # five or fewer are all named
     assert len(_breakdown(m, "4", 629.0)["top"]) == 5 and _breakdown(m, "4", 629.0)["others"] is None
     assert _breakdown(m, "9", 10.0) is None
+
+
+def test_category_that_paid_back_more_than_it_took_is_below_zero():
+    from app.insights import _extra_tile
+
+    def month(m, shops):
+        return {"m": m, "cats": {"4": sum(s[1] for s in shops)}, "shops": {"4": shops}, "saving": 0}
+    done = [month(f"2026-{m:02d}", [("Book Barn", 200.0, 2)]) for m in range(5, 11)]
+    done.append(month("2026-11", [("Book Barn", 20.0, 1), ("Chair Store", -50.0, 1)]))
+    tile = _extra_tile(done, {4: {"name": "Shopping"}})
+    assert (tile["value"], tile["badge"], tile["breakdown"]["others"]["amount"]) == ("-$30.00", "-$230 vs usual", -50.0)
+
+
+def shown(text):
+    """The number in an amount as the app shows it: -180.0 for "-$180"."""
+    return float(text.replace("$", "").replace(",", ""))
+
+
+def test_outlier_receipt_adds_up_to_its_total(tmp_path, monkeypatch):
+    """The merchants listed, and the line for the rest, make the amount above them, as shown."""
+    from test_app import insights_clock
+    insights_clock(monkeypatch, 2026, 12, 20)
+    rows = [spend(f"u{m}", f"2026-{m:02d}-05", "Book Barn", 20) for m in range(1, 13)]
+    six = [("Lamp Works", 90.45), ("Sofa Store", 80.45), ("Pine Rugs", 70.45), ("Tin Cup", 60.4), ("Paper Shop", 50.4), ("Yarn Co", 9.3)]
+    months = {
+        "2026-03": [("Lamp Works", 40.25), ("Pen Shop", 30.4), ("Tin Cup", 5.05), ("Chair Store", -0.75)],  # under $100, so with cents
+        "2026-05": [("Lamp Works", 340.0), ("Pen Shop", 40.0), ("Chair Store", -180.0)],  # one paid money back
+        "2026-07": six,                                                                   # two more than fit
+        "2026-09": [*six, ("Chair Store", -60.2)],                                        # both, and more came back
+        "2026-11": [("Lamp Works", 340.4), ("Pen Shop", 60.45), ("Tin Cup", 30.35)],      # only rounding
+    }
+    for m, shops in months.items():
+        rows += [spend(f"{m}{i}", f"{m}-{10 + i}", *s) for i, s in enumerate(shops)]
+    db, app = client_with(tmp_path, monkeypatch, rows, CARD)
+    with TestClient(app) as c:
+        c.cookies.set("finance_session", "tok")
+        d = c.get("/api/insights").json()
+    got = {}
+    for m in months:
+        (tile,) = next(x for x in d["months"] if x["m"] == m)["unusual"]
+        b = tile["breakdown"]
+        lines = [s["amount"] for s in b["top"]] + ([b["others"]["amount"]] if b["others"] else [])
+        assert round(sum(map(shown, lines)), 2) == shown(tile["value"]), (m, tile["value"], lines)
+        got[m] = tile["value"], lines, b["others"] and (b["others"]["count"], b["others"]["label"])
+    assert got["2026-03"] == ("$94.95", ["$40.25", "$30.40", "$20.00", "$5.05", "-$0.75"], (1, "Everything else"))
+    assert got["2026-05"] == ("$220", ["$340", "$40", "$20", "-$180"], (1, "Everything else"))
+    assert got["2026-07"] == ("$381", ["$90", "$80", "$70", "$60", "$50", "$31"], (2, None))
+    assert got["2026-09"] == ("$321", ["$90", "$80", "$70", "$60", "$50", "-$29"], (3, "Everything else"))
+    # 340 + 60 + 30 + 20 is $1 short: the dollar goes to the amount that was rounded down the most.
+    assert got["2026-11"] == ("$451", ["$340", "$61", "$30", "$20"], None)
 
 
 def test_credit_on_its_way_once_its_charge_is_on_the_card(tmp_path, monkeypatch):
