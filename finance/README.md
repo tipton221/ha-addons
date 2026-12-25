@@ -42,6 +42,12 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.82:
+
+- `tips` in `GET /api/transactions/...` says whether a tip makes sense there: not on money in, a bill, a transfer, or a category that is charged by itself, such as subscriptions.
+- `urgent` on a connection in `GET /api/accounts` is true when nothing comes in until a new sign-in.
+- The Plaid page tells the native app when Plaid's own box is up.
+
 Version 2.2.81:
 
 - Categories: each starter category remembers which one it is (`categories.starter`), so renaming it keeps the bank's transactions, tips and transfers with it.

@@ -155,6 +155,10 @@ function plaidHandler(token, extra) {
   return Plaid.create({
     token,
     ...extra,
+    // The native app shows its own Cancel until Plaid's box, which has one, is up.
+    onEvent: (name) => {
+      if (name === "OPEN" && nativeApp()) window.webkit.messageHandlers.finance.postMessage({ opened: true });
+    },
     onSuccess: async (publicToken, metadata) => {
       const state = JSON.parse(localStorage.getItem(LINK_KEY) || "{}");
       localStorage.removeItem(LINK_KEY);

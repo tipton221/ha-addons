@@ -3280,7 +3280,7 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         assert c.post(f"/api/credits/{sid}", json={"name": "  "}, headers=H).status_code == 400
         assert c.post(f"/api/credits/{sid}", json={"name": "Video credit"}, headers=H).status_code == 200
         d = c.get("/api/credits").json()
-        assert d["monthly"] == "≈ $35.00 a month"
+        assert d["monthly"] == "≈ $35.00 per month"
         item = {x["name"]: x for x in d["groups"][0]["items"]}["Video credit"]
         assert item["account"] == "Card A" and item["form"]["name"] == "Video credit"
         badges = {x["id"]: x["credit"] for g in c.get("/api/inbox").json()["groups"] for x in g["items"]}
@@ -3310,7 +3310,7 @@ def test_card_credits_api_import_edit_and_inbox(tmp_path, monkeypatch):
         offers = {x["name"]: x for g in d["groups"] for x in g["items"]}["Offers"]
         assert offers["varies"] and offers["period"] == "Date varies" and offers["amount"] == "$42.50"
         assert offers["line"].startswith("$42.50 this month · ") and offers["line"].endswith(" this year")
-        assert d["monthly"] == "≈ $20.00 a month"  # Rides and the quarterly Gym credit, not Offers
+        assert d["monthly"] == "≈ $20.00 per month"  # Rides and the quarterly Gym credit, not Offers
         badges = {x["id"]: x["credit"] for g in c.get("/api/inbox").json()["groups"] for x in g["items"]}
         assert badges["o1"] == "Offers" and badges["o2"] == "Offers"
 
