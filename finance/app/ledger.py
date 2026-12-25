@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from .bills import bill_matches, bill_series, bill_status, has_key, normalize
+from .bills import bill_matches, bill_series, bill_status, has_key, letters_only, normalize
 from .db import Database
 
 import re
@@ -94,6 +94,37 @@ def seed_categories(db: Database) -> None:
                          [(n, c, i, kinds.get(n, "spending")) for i, (n, c) in enumerate(STARTER_CATEGORIES)])
 
 
+def mark_starters(conn) -> None:
+    """Note which starter category each one is, by its name, before it can be renamed. The bank's own
+    categories go by that from then on."""
+    held = {r["starter"] for r in conn.execute("SELECT starter FROM categories WHERE starter IS NOT NULL")}
+    conn.executemany("UPDATE categories SET starter=name WHERE starter IS NULL AND name=?",
+                     [(n,) for n, _ in STARTER_CATEGORIES if n not in held])
+
+
+def starter_ids(cats) -> dict[str, int]:
+    """Starter category name to the id of the category it is now."""
+    return {c["name"]: c["id"] for c in cats} | {c["starter"]: c["id"] for c in cats if c["starter"]}
+
+
+def is_starter(cat: dict | None, name: str) -> bool:
+    return bool(cat) and (cat.get("starter") or cat.get("name")) == name
+
+
+def move_nameless_rule(conn) -> None:
+    """Shops without a letter in their name used to share one rule, saved under nothing. Each now has its
+    own, starting with what that one said."""
+    rule = conn.execute("SELECT display_name, category_id FROM merchant_rules WHERE merchant_key=''").fetchone()
+    if not rule:
+        return
+    names = {r["merchant"] or r["name"] or "" for r in conn.execute(
+        "SELECT DISTINCT merchant, name FROM transactions WHERE source='plaid'")}
+    conn.executemany("INSERT OR IGNORE INTO merchant_rules (merchant_key, display_name, category_id) VALUES (?, ?, ?)",
+                     [(key, rule["display_name"], rule["category_id"])
+                      for key in {normalize(n) for n in names if not letters_only(n)} - {""}])
+    conn.execute("DELETE FROM merchant_rules WHERE merchant_key=''")
+
+
 def categories(db: Database) -> list[dict]:
     with db.connect() as conn:
         return [dict(r) for r in conn.execute("SELECT * FROM categories ORDER BY name COLLATE NOCASE")]
@@ -115,7 +146,7 @@ def _category_id(t: dict, rule: dict, by_name: dict[str, int]) -> int | None:
 
 def category_counts(db: Database) -> dict[int, int]:
     """How many transactions use each category, counted the way Search finds them."""
-    by_name = {c["name"]: c["id"] for c in categories(db)}
+    by_name = starter_ids(categories(db))
     with db.connect() as conn:
         rules = {r["merchant_key"]: dict(r) for r in conn.execute("SELECT * FROM merchant_rules")}
     counts: dict[int, int] = {}
@@ -135,7 +166,9 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
         rules = {r["merchant_key"]: dict(r) for r in conn.execute("SELECT * FROM merchant_rules")}
     # Bills with their schedules (next date, average amount for varying ones) for automatic tags.
     # Ended (stale) bills still tag their old charges.
-    all_bills = {b["id"]: b for b in bill_status(db)}
+    from .transit import in_transit, pacific_today
+    today = today or pacific_today()
+    all_bills = {b["id"]: b for b in bill_status(db, today)}
     bills = [b for b in all_bills.values() if b["active"]]
     series = bill_series(db, bills) if bills else {}
     with db.connect() as conn:
@@ -144,10 +177,9 @@ def resolve(db: Database, txns: list[dict], today: date | None = None) -> list[d
             "SELECT t.id, COALESCE(a.display_name, a.name) AS label FROM transactions t "
             "JOIN accounts a ON a.account_id = t.account_id WHERE t.source='plaid' AND t.id IN "
             f"({','.join('?' * len(peer_ids))})", peer_ids)} if peer_ids else {}
-    by_name = {c["name"]: cid for cid, c in cats.items()}
+    by_name = starter_ids(cats.values())
     # Payments one account shows and the other doesn't yet (counted as posted for up to 7 days).
-    from .transit import in_transit, pacific_today
-    transit = {i["id"]: i for i in in_transit(db, today or pacific_today())["items"] if not i["late"]}
+    transit = {i["id"]: i for i in in_transit(db, today)["items"] if not i["late"]}
     # Which bills a merchant could belong to, worked out once per merchant rather than per transaction.
     could_be: dict[str, list[dict]] = {}
     for t in txns:
@@ -201,7 +233,7 @@ def tip_info(t: dict) -> tuple[dict | None, float | None]:
     if pending is None or abs(pending - amount) < 0.005:
         return None, None
     diff = round(amount - pending, 2)
-    if not no_tip and 0 < diff <= pending and (t.get("category_info") or {}).get("name") == TIP_CATEGORY:
+    if not no_tip and 0 < diff <= pending and is_starter(t.get("category_info"), TIP_CATEGORY):
         return {"amount": diff, "pct": round(100 * diff / pending), "manual": False, "pending": pending}, None
     return None, diff
 
@@ -213,8 +245,7 @@ def list_transactions(db: Database, *, reviewed: bool | None = None, account: st
     record, which only a transaction's own page needs."""
     clauses, args = ["t.source = 'plaid'"], []
     if reviewed is not None:
-        clauses.append("t.reviewed = ?")
-        args.append(1 if reviewed else 0)
+        clauses.append(f"t.reviewed = {1 if reviewed else 0}")  # written out, so its small index can be used
     if account:  # one account, or any of several
         ids = [account] if isinstance(account, str) else list(account)
         clauses.append(f"t.account_id IN ({','.join('?' * len(ids))})")
@@ -245,7 +276,7 @@ def group_by_date(txns: list[dict], today: date) -> list[tuple[str, list[dict]]]
             label = "Today"
         elif d == today - timedelta(days=1):
             label = "Yesterday"
-        elif d.year == today.year:
+        elif d.year == today.year or abs((today - d).days) < 7:  # a few days ago is a weekday, also in January
             label = d.strftime("%A, %B %-d")
         else:
             label = d.strftime("%B %-d, %Y")

@@ -152,7 +152,12 @@ _WORDS = re.compile(r"[a-z]+")
 
 @functools.lru_cache(maxsize=50000)
 def normalize(name: str) -> str:
-    """Merchant key: lowercase words without digits or punctuation."""
+    """Merchant key: lowercase words without digits or punctuation. When that leaves nothing (a shop called
+    "24", or only "Autopay"), the name as it is, so two of those aren't taken for the same one."""
+    return letters_only(name) or " ".join((name or "").lower().split())[:60]
+
+
+def letters_only(name: str) -> str:
     words = _WORDS.findall((name or "").lower())
     return " ".join(w for w in words if w not in {"inc", "llc", "com", "www", "the", "payment", "autopay"})[:60]
 

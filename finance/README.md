@@ -42,6 +42,19 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.81:
+
+- Categories: each starter category remembers which one it is (`categories.starter`), so renaming it keeps the bank's transactions, tips and transfers with it.
+- Merchants: a shop whose name has no letters, such as "24", has its own rule and bills. They used to share one.
+- Search: punctuation doesn't matter ("barneys" finds "Barney's"). Without a search, any order other than the newest first looks at every transaction, not at the latest 100.
+- Card credits: one that posts late counts for the period of the purchase it pays back, when that purchase is found on the card within 45 days before; otherwise the three-day rule still holds. No reminder when less than $5.00, or less than a tenth of the credit, is left, unless that is all of it.
+- Refunds: a charge is closed once about 90% of it came back, in one refund or in several. A smaller one leaves it waiting, and it can still be marked received by hand.
+- Loans: any charge from the servicer counts as a payment, also one too high to get the bill's tag. Deleting a bill lets go of the loan or IRA that used it, and `used_by` in `GET /api/bills` names them beforehand.
+- Inbox: `notices` says what is wrong with a bank, in words. `POST /api/posted/seen` takes the `ids` on screen; without them it dismisses everything, as before.
+- Dates within a week never show a year, and amounts taken off have one minus at most.
+- A passkey can only be added with a challenge given out for that, which takes the setup code or a signed-in device. `server/setup.sh` accepts an empty setup code once there is a passkey.
+- Three partial indexes for what is asked for all the time (to review, pending, and transfers), and payments in transit are worked out once per answer.
+
 Version 2.2.80:
 
 - Notifications (`finance/app/alerts.py`): a message counts as told only once a device has accepted it. Requests to Apple are tried up to three times, and anything still waiting is tried again after 1, 5, 15, and then every 60 minutes. One message is worked out at a time, so two syncs can't send the same one.

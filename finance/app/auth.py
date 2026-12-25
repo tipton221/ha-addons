@@ -122,23 +122,24 @@ class Sessions:
 
 
 class Challenges:
-    """Short-lived WebAuthn challenges, kept in memory (single process)."""
+    """Short-lived WebAuthn challenges, kept in memory (single process). Each is good only for what it was
+    given out for: signing in, or adding a passkey."""
 
     def __init__(self):
-        self._store: dict[str, tuple[bytes, float]] = {}
+        self._store: dict[str, tuple[bytes, float, str]] = {}
 
-    def issue(self, challenge: bytes) -> str:
+    def issue(self, challenge: bytes, purpose: str) -> str:
         now = time.time()
         self._store = {k: v for k, v in self._store.items() if v[1] > now}
         key = secrets.token_urlsafe(16)
-        self._store[key] = (challenge, now + CHALLENGE_TTL)
+        self._store[key] = (challenge, now + CHALLENGE_TTL, purpose)
         return key
 
-    def take(self, key: str | None) -> bytes | None:
+    def take(self, key: str | None, purpose: str) -> bytes | None:
         if not key:
             return None
         item = self._store.pop(key, None)
-        if not item or item[1] < time.time():
+        if not item or item[1] < time.time() or item[2] != purpose:
             return None
         return item[0]
 

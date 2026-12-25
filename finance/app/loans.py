@@ -1,7 +1,8 @@
 """Loans: balance, rate, payment, payoff projection, and Public Service Loan Forgiveness progress.
 
 A loan is a debt account (added by hand as a loan, or a Plaid loan account) with details saved in
-the loans table. Its payments are the transactions tagged with the recurring bill chosen for it.
+the loans table. Its payments are the charges of the recurring bill chosen for it, and any other from
+the same servicer.
 
 PSLF counts qualifying months, not payments: the count entered from studentaid.gov (as of its
 "last updated" date) plus one for each later month with a payment, unless that month is marked as
@@ -16,9 +17,11 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from .bills import bill_status, has_key
 from .db import Database
 from .insights import MANUAL_DEBTS, REMOVED
 from .ledger import list_transactions, resolve
+from .transit import pacific_today
 
 PSLF_TARGET = 120
 MAX_MONTHS = 600
@@ -71,12 +74,21 @@ def loan_accounts(db: Database) -> list[dict]:
 
 
 def payments(db: Database, bill_id: int | None, since: str) -> list[dict]:
-    """Payments to the loan (transactions tagged with its bill) on or after a day."""
-    if not bill_id:
+    """Payments to the loan on or after a day: the charges tagged with its bill, and any other from the same
+    servicer. One that went up by more than a little (a new payment after recertification) isn't tagged until
+    the bill's amount is updated, but it paid the loan all the same."""
+    bill = next((b for b in bill_status(db, pacific_today()) if b["id"] == bill_id), None) if bill_id else None
+    if not bill:
         return []
-    rows = resolve(db, list_transactions(db, where="t.date >= ? AND t.amount > 0", params=(since,), limit=0))
-    return sorted((t for t in rows if t["bill"] and t["bill"]["id"] == bill_id and not t["pending"]),
-                  key=lambda t: t["date"])
+
+    def pays(t: dict) -> bool:
+        if t["bill"]:
+            return t["bill"]["id"] == bill_id
+        return (t["bill_id"] is None and not t["transfer"] and bool(bill["active"]) and has_key(bill, t["merchant_key"])
+                and bill["owners"].get(t["id"], bill_id) == bill_id
+                and not (bill.get("archived_on") and t["date"] > bill["archived_on"]))
+    rows = resolve(db, list_transactions(db, where="t.date >= ? AND t.amount > 0 AND t.pending = 0", params=(since,), limit=0))
+    return sorted((t for t in rows if pays(t)), key=lambda t: t["date"])
 
 
 def roll_forward(balance: float, since: str, rate: float, pays: list[tuple[str, float]], day: str) -> float:

@@ -4,9 +4,10 @@ quarterly store credit), how much of each is used this period, and reminders bef
 Each money in counts toward at most one credit. The strongest reason wins: assigned to it in the
 transaction editor; tagged to the credit's income bill; on the credit's card with a merchant it
 took over from a deleted income bill and a matching amount; or on the credit's card with every
-word of the credit's match text and no more than the credit's amount (plus room for tax). Credits
-often post a few days after the purchase, so one dated in the first few days of a period counts
-for the period before when that one still had room. A credit marked used by hand counts in full
+word of the credit's match text and no more than the credit's amount (plus room for tax). A credit
+counts for the period of the purchase it pays back, when that purchase can be found on the card.
+Otherwise one dated in the first few days of a period counts for the period before, when that one
+still had room, as credits often post a few days after the purchase. A credit marked used by hand counts in full
 for that period; an amount used so far entered by hand (for a credit that never shows on the
 card) counts as that much, in place of what posted.
 
@@ -30,7 +31,9 @@ from .db import Database
 PERIODS = ("month", "quarter", "half", "year")
 PERIOD_MONTHS = {"month": 1, "quarter": 3, "half": 6, "year": 12}
 LATE_POST_DAYS = 3     # a credit dated this early in a period may be for the one before
+PAID_BACK_DAYS = 45    # the purchase a credit pays back was at most this long before it
 REMIND_DAYS = 5        # remind this many days before a period ends
+REMIND_LEAST = 5.0     # and only about this much or more (or a tenth of the credit, or all of a small one)
 
 
 def bounds(period: str, d: date) -> tuple[date, date]:
@@ -99,6 +102,23 @@ def _charge(c: dict, charges: list[dict], start: date, end: date) -> dict | None
     return None
 
 
+def _paid_back(c: dict, t: dict, charges: list[dict], taken: set[int]) -> dict | None:
+    """The purchase that money in t pays back: the latest one on its card with the credit's own words
+    (without "credit") and at least its amount, that no earlier credit paid back."""
+    words = set(normalize(c["match"] or "").split()) - {"credit", "credits"}
+    if not words:
+        return None
+    since = (date.fromisoformat(t["date"]) - timedelta(days=PAID_BACK_DAYS)).isoformat()
+    for i in range(len(charges) - 1, -1, -1):
+        x = charges[i]
+        if (since <= x["bought"] <= t["date"] and x["account_id"] == t["account_id"] and i not in taken
+                and x["amount"] >= -t["amount"] * 0.98
+                and words <= set(normalize(f"{x['merchant'] or ''} {x['name'] or ''}").split())):
+            taken.add(i)
+            return x
+    return None
+
+
 def next_time(c: dict, bills: list[dict], today: date) -> dict | None:
     """When a credit that comes on its own runs next: {"date", "about"}. From the subscription it pays
     back, when that is one of the recurring bills (the credit's words without "credit", on its card, for
@@ -157,8 +177,9 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
         return []
     with db.connect() as conn:
         charges = [dict(r) for r in conn.execute(
-            "SELECT account_id, date, name, merchant, amount, pending FROM transactions "
-            "WHERE source='plaid' AND amount > 0 AND date >= ? ORDER BY date", (bounds("year", today)[0].isoformat(),))]
+            "SELECT account_id, date, COALESCE(authorized_date, date) AS bought, name, merchant, amount, pending FROM transactions "
+            "WHERE source='plaid' AND amount > 0 AND date >= ? ORDER BY date",
+            ((today - timedelta(days=400 + PAID_BACK_DAYS)).isoformat(),))]
         marks = {(r["credit_id"], r["period_start"]): r["used"] for r in conn.execute("SELECT * FROM credit_marks")}
     owner = assign(credits, money_in)
     out = []
@@ -169,14 +190,16 @@ def status(db: Database, today: date, resolved_bills: dict[str, int] | None = No
         start, end = bounds(c["period"], today)
         used: dict[date, float] = defaultdict(float)
         hits = []
+        taken: set[int] = set()
         for t in money_in:
             if owner.get(t["id"]) != c["id"]:
                 continue
             d = date.fromisoformat(t["date"])
             p, _ = bounds(c["period"], d)
-            earlier, _ = bounds(c["period"], d - timedelta(days=LATE_POST_DAYS))
+            bought = _paid_back(c, t, charges, taken)
+            earlier, _ = bounds(c["period"], date.fromisoformat(bought["bought"]) if bought else d - timedelta(days=LATE_POST_DAYS))
             if earlier != p and used.get(earlier, 0) + 0.005 < amount_for(c, earlier):
-                p = earlier  # posted a few days into the next period, for a purchase in this one
+                p = earlier  # posted in the next period, for a purchase in this one
             used[p] += -t["amount"]
             if p == start:
                 hits.append(t)
@@ -206,8 +229,11 @@ def _varies(c: dict, today: date, mine: list[dict]) -> dict:
 
 def soon(items: list[dict]) -> list[dict]:
     """Shown credits with money left that end within the reminder window. Not ones that come on their
-    own: there's nothing to do about those."""
-    return [c for c in items if not c["hidden"] and not c.get("varies") and not c.get("auto") and c["left"] > 0 and c["days_left"] < REMIND_DAYS + 1]
+    own, as there's nothing to do about those, and not for a dollar or two."""
+    def worth_it(c: dict) -> bool:
+        return c["left"] > 0 and c["left"] + 0.005 >= min(c["this_amount"], max(REMIND_LEAST, 0.1 * c["this_amount"]))
+    return [c for c in items if not c["hidden"] and not c.get("varies") and not c.get("auto") and worth_it(c)
+            and c["days_left"] < REMIND_DAYS + 1]
 
 
 def takeover_target(credits: list[dict], bill: dict, rows: list[dict]) -> dict | None:
