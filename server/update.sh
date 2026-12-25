@@ -59,7 +59,7 @@ elif [ ! -e "$KEY_DONE" ]; then
   unset KEY
 fi
 
-# What the app shows at the bottom of Accounts: the running version, and an update in progress.
+# What the app shows at the bottom of Settings: the running version, and an update in progress.
 version_of() { git show "$1:finance/config.yaml" 2>/dev/null | grep -m1 '^version:' | cut -d'"' -f2; }
 report() {  # report STATE RUNNING_REV [TARGET_REV]
   STATE="$1" RUN_REV="${2:-}" RUN_VER="$(version_of "${2:-HEAD}")" TARGET_REV="${3:-}" \

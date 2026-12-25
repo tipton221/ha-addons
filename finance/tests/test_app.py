@@ -285,7 +285,7 @@ def test_coverage(tmp_path):
     assert round(c["annual_reserve"], 2) == round(325 / 12, 2)
 
 
-def test_inbox_pages_and_review_all(tmp_path, monkeypatch):
+def test_inbox_and_review_all(tmp_path, monkeypatch):
     settings = make_settings(tmp_path, monkeypatch)
     db = Database(tmp_path / "finance.db")
     db.set_kv("inbox_initialized", "1")
@@ -295,15 +295,14 @@ def test_inbox_pages_and_review_all(tmp_path, monkeypatch):
          accounts=[("card", "Gold", "credit", 100.0, None)])
     with TestClient(create_app(settings, background_sync=False)) as c:
         c.cookies.set("finance_session", "tok")
-        page = c.get("/").text
-        inbox_html = page.split('id="inbox"')[1].split("</ul>")[0]
-        assert "New Shop" in inbox_html and "Pending" in inbox_html and "Old Shop" not in inbox_html
-        assert "Old Shop" in page.split('id="all"')[1]  # reviewed ones list below
+        d = c.get("/api/inbox").json()
+        assert {(t["name"], t["pending"]) for t in d["to_review"]} == {("New Shop", True), ("Other", False)}
+        assert listed(d) == ["Old Shop"]  # reviewed ones list below
         assert c.post("/api/inbox/review-all", json={"ids": ["n1", "n2"]}, headers=H).json()["count"] == 2
-        assert "All caught up" in c.get("/").text
-        for path in ("/bills", "/search", "/accounts", "/search?q=old&min=1"):
+        assert c.get("/api/inbox").json()["to_review"] == []
+        for path in ("/api/bills", "/api/search", "/api/accounts", "/api/search?q=old&min=1"):
             assert c.get(path).status_code == 200, path
-        assert "Old Shop" in c.get("/search?q=old").text
+        assert listed(c.get("/api/search?q=old").json()) == ["Old Shop"]
 
 
 def test_inbox_migration_marks_old_history_reviewed(tmp_path, monkeypatch):
@@ -338,7 +337,7 @@ def test_bills_api_and_export(tmp_path, monkeypatch):
         assert c.post("/api/paydays", json={"kind": "semimonthly", "days": [10, 25], "start": "nope"}, headers=H).status_code == 400
         assert c.post("/api/paydays", json={"kind": "semimonthly", "days": [10, 25], "start": "2099-01-10"}, headers=H).status_code == 200
         assert json.loads(db.get_kv("payday_schedule"))["start"] == "2099-01-10"
-        assert "starting Jan 10" in c.get("/bills").text
+        assert "starting Jan 10" in c.get("/api/bills").json()["paydays"]["text"]
         c.post("/api/paydays", json={"kind": "semimonthly", "days": [10, 25], "start": ""}, headers=H)
         assert "start" not in json.loads(db.get_kv("payday_schedule"))
         r = c.get("/export.csv?q=amazon")
@@ -370,6 +369,17 @@ def test_bill_matches_similar_amount_only(tmp_path):
 
 
 # ---------------------------------------------------------------- 0.4.0: merchants, categories, notes
+
+def listed(answer):
+    """The names in a list of days (the Inbox's All transactions, or Search), in order."""
+    return [t["name"] for g in answer["groups"] for t in g["items"]]
+
+
+def shown(c, tid):
+    """A transaction's row as the Inbox lists it."""
+    d = c.get("/api/inbox").json()
+    return next(t for t in d["to_review"] + [t for g in d["groups"] for t in g["items"]] if t["id"] == tid)
+
 
 def client_with(tmp_path, monkeypatch, rows, accounts):
     settings = make_settings(tmp_path, monkeypatch)
@@ -431,14 +441,12 @@ def test_notes_account_names_and_filters(tmp_path, monkeypatch):
         c.post("/api/transactions/plaid/a1", json={"note": "Birthday gift for a friend"}, headers=H)
         assert c.post("/api/accounts/card/rename", json={"name": "Everyday Card"}, headers=H).status_code == 200
         assert c.post("/api/accounts/nope/rename", json={"name": "X"}, headers=H).status_code == 404
-        page = c.get("/").text
-        assert "Birthday gift for a friend" in page and "Everyday Card" in page
+        row = shown(c, "a1")
+        assert row["note"] == "Birthday gift for a friend" and row["account"] == "Everyday Card"
         # Narrow the list to one account, then back to all.
-        all_html = c.get("/?account=bank").text.split('id="all"')[1]
-        assert "Shop Two" in all_html and "Shop One" not in all_html
-        all_html = c.get("/").text.split('id="all"')[1]
-        assert "Shop One" in all_html and "Shop Two" in all_html
-        assert "Shop One" in c.get("/search?q=birthday").text
+        assert listed(c.get("/api/inbox?account=bank").json()) == ["Shop Two"]
+        assert listed(c.get("/api/inbox").json()) == ["Shop Two", "Shop One"]
+        assert listed(c.get("/api/search?q=birthday").json()) == ["Shop One"]
 
 
 def test_categories_crud(tmp_path, monkeypatch):
@@ -450,7 +458,7 @@ def test_categories_crud(tmp_path, monkeypatch):
         assert c.post("/api/categories", json={"name": "Hobbies"}, headers=H).status_code == 400
         c.post("/api/transactions/plaid/a1", json={"category_id": new, "scope": "merchant"}, headers=H)
         c.post("/api/categories", json={"id": new, "name": "Hobby gear", "color": "pink"}, headers=H)
-        assert "Hobby gear" in c.get("/").text
+        assert shown(c, "a1")["category"]["name"] == "Hobby gear"
         c.post(f"/api/categories/{new}/delete", headers=H)
         assert c.get("/api/transactions/plaid/a1").json()["category_id"] is not None  # back to the default
 
@@ -464,15 +472,14 @@ def test_paging_and_bill_tag(tmp_path, monkeypatch):
         conn.execute("INSERT INTO bills (name, match, amount, cadence, color) VALUES ('Phone', 'phone co', 99, 'monthly', 'teal')")
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        page = c.get("/").text
-        assert page.count('class="txn-item"') == 60 and 'class="pill tag bill-1">↻ Phone' in page
-        cursor = page.split('data-before="')[1].split('"')[0]
-        more = c.get(f"/api/transactions/page?before={cursor}").text
-        assert more.count('class="txn-item"') == 60 and 'data-before="' in more
-        cursor2 = more.split('data-before="')[1].split('"')[0]
-        last = c.get(f"/api/transactions/page?before={cursor2}").text
-        assert last.count('class="txn-item"') == 11 and "data-before" not in last
-        assert c.get("/api/transactions/page?before=garbage").status_code == 400
+        first = c.get("/api/inbox").json()
+        assert len(listed(first)) == 60 and shown(c, "bill1")["bill"]["name"] == "Phone"
+        more = c.get("/api/inbox", params={"before": first["next"]}).json()
+        assert len(listed(more)) == 60 and more["next"]
+        last = c.get("/api/inbox", params={"before": more["next"]}).json()
+        assert len(listed(last)) == 11 and last["next"] is None
+        assert len(set(listed(first) + listed(more) + listed(last))) == 131  # each one once
+        assert c.get("/api/inbox?before=garbage").status_code == 400
 
 
 def test_new_columns_added_to_old_database(tmp_path):
@@ -491,7 +498,7 @@ def test_new_columns_added_to_old_database(tmp_path):
 
 # ---------------------------------------------------------------- 0.4.1: colors and varying bills
 
-def test_custom_hex_colors_and_stylesheet(tmp_path, monkeypatch):
+def test_custom_hex_colors(tmp_path, monkeypatch):
     from app.ledger import valid_color
     assert valid_color("teal") == "teal" and valid_color("#A1B2C3") == "#a1b2c3"
     assert valid_color("a1b2c3") == "#a1b2c3" and valid_color("red; }") == "gray"
@@ -499,10 +506,8 @@ def test_custom_hex_colors_and_stylesheet(tmp_path, monkeypatch):
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
         cid = c.post("/api/categories", json={"name": "Hobbies", "color": "#12AB34"}, headers=H).json()["id"]
-        css = c.get("/colors.css")
-        assert css.headers["content-type"].startswith("text/css")
-        assert f".cat-{cid} {{ --c: #12ab34; }}" in css.text
-        assert ".cat-1 { --c: var(--blue); }" in css.text
+        colors = {x["id"]: (x["color"], x["color_name"]) for x in c.get("/api/accounts").json()["categories"]}
+        assert colors[cid] == ("#12ab34", "#12ab34") and colors[1] == ("#0a84ff", "blue")
 
 
 def test_varying_bill(tmp_path):
@@ -529,7 +534,7 @@ def test_bill_amount_required_unless_varies(tmp_path, monkeypatch):
         c.cookies.set("finance_session", "tok")
         assert c.post("/api/bills", json={"name": "Power", "amount": ""}, headers=H).status_code == 400
         assert c.post("/api/bills", json={"name": "Power", "varies": True, "color": "#ff00aa"}, headers=H).status_code == 200
-        assert "≈" in c.get("/bills").text
+        assert c.get("/api/bills").json()["bills"][0]["amount"].startswith("≈")
 
 
 # ---------------------------------------------------------------- 0.4.3: pending to posted, scheduled, icons
@@ -575,18 +580,17 @@ def test_tip_badge_scheduled_section_and_icons(tmp_path, monkeypatch):
     with TestClient(app) as c:
         assert c.get("/", follow_redirects=False).status_code == 303  # signed out: redirected
         c.cookies.set("finance_session", "tok")
-        page_html = c.get("/").text
-        assert "Tip +$2.84 · 15%" in page_html
-        assert 'id="scheduled"' in page_html and "Phone Co" in page_html.split('id="scheduled"')[1]
-        c.cookies.clear()
-        assert c.get("/manifest.json").json()["display"] == "standalone"  # reachable before signing in
+        d = c.get("/api/inbox").json()
+        assert d["groups"][0]["items"][0]["tip"] == "Tip +$2.84 · 15%"
+        assert d["scheduled"]["count"] == 1 and d["scheduled"]["next"].endswith("Phone Co")
+        c.cookies.clear()  # reachable before signing in
         assert c.get("/favicon.ico").headers["content-type"] == "image/png"
         assert c.get("/static/icons/apple-touch-icon.png").status_code == 200
 
 
 # ---------------------------------------------------------------- 0.4.4: scheduled list follows the account filter
 
-def test_scheduled_all_bills_reverse_order_and_filtered(tmp_path, monkeypatch):
+def test_scheduled_bills_in_order_and_filtered(tmp_path, monkeypatch):
     from datetime import timedelta
     t = D.today()
     rows = [("p1", "card", (t - timedelta(days=20)).isoformat(), "PHONE CO", "Phone Co", 50.0, 0, "X", "X", 1),
@@ -598,13 +602,12 @@ def test_scheduled_all_bills_reverse_order_and_filtered(tmp_path, monkeypatch):
         conn.execute("INSERT INTO bills (name, match, amount, cadence) VALUES ('Stream Box', 'stream box', 120, 'yearly')")
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        sched = c.get("/").text.split('id="scheduled"')[1].split("</details>")[0]
-        head, listed = sched.split("</summary>", 1)
-        assert "Next" in head and "Phone Co" in head  # the panel names the next bill
-        # The yearly bill is ~65 days out (beyond 30) and listed first; the next one is last.
-        assert "Stream Box" in listed and listed.index("Stream Box") < listed.index("Phone Co")
-        sched = c.get("/?account=card").text.split('id="scheduled-wrap"')[1].split("</details>")[0]
-        assert "Phone Co" in sched and "Stream Box" not in sched
+        sched = c.get("/api/inbox").json()["scheduled"]
+        assert sched["count"] == 2 and sched["next"].endswith("Phone Co")  # the panel names the next bill
+        d = c.get("/api/bills").json()  # the yearly bill is ~65 days out, so it comes after
+        names = {b["id"]: b["name"] for b in d["bills"]}
+        assert [names[i] for i in d["scheduled"]["ids"]] == ["Phone Co", "Stream Box"]
+        assert c.get("/api/inbox?account=card").json()["scheduled"]["count"] == 1
 
 
 def test_bill_account_choice_overrides_last_charge(tmp_path, monkeypatch):
@@ -618,14 +621,16 @@ def test_bill_account_choice_overrides_last_charge(tmp_path, monkeypatch):
         bid = conn.execute("SELECT id FROM bills").fetchone()["id"]
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        assert "Automatic (Card A)" in c.get("/bills").text
+        def paid_with(account):
+            sched = c.get(f"/api/inbox?account={account}").json()["scheduled"]
+            return bool(sched) and sched["next"].endswith("Phone Co")
+        assert c.get("/api/bills").json()["bills"][0]["form"]["auto_account"] == "Card A"
         body = {"id": bid, "name": "Phone Co", "amount": "50", "cadence": "monthly", "account_id": "card2"}
         assert c.post("/api/bills", json=body, headers=H).status_code == 200
-        assert "Phone Co" not in c.get("/?account=card").text.split('id="scheduled-wrap"')[1].split('id="all"')[0]
-        assert "Phone Co" in c.get("/?account=card2").text.split('id="scheduled-wrap"')[1].split('id="all"')[0]
+        assert not paid_with("card") and paid_with("card2")
         assert c.post("/api/bills", json={**body, "account_id": "nope"}, headers=H).status_code == 400
         assert c.post("/api/bills", json={**body, "account_id": ""}, headers=H).status_code == 200  # back to automatic
-        assert "Phone Co" in c.get("/?account=card").text.split('id="scheduled-wrap"')[1].split('id="all"')[0]
+        assert paid_with("card")
 
 
 # ---------------------------------------------------------------- 1.1.0: transfers and card payments
@@ -643,18 +648,16 @@ def test_card_payment_pairs_reviews_together_and_skips_search_totals(tmp_path, m
         with db.connect() as conn:
             peer = {r["id"]: r["transfer_peer"] for r in conn.execute("SELECT id, transfer_peer FROM transactions")}
         assert peer == {"pay": "rcv", "rcv": "pay", "buy": None, "ref": None}
-        page_html = c.get("/").text
-        assert "⇄ To Card A" in page_html and "⇄ From Checking" in page_html
+        assert shown(c, "pay")["transfer"] == "To Card A" and shown(c, "rcv")["transfer"] == "From Checking"
         assert c.post("/api/transactions/plaid/pay/review", json={"reviewed": True}, headers=H).json()["peer"] == "rcv"
         with db.connect() as conn:
             assert conn.execute("SELECT reviewed FROM transactions WHERE id='rcv'").fetchone()[0] == 1
-        s = c.get("/search?start=2026-11-01").text
-        assert "out $40.00 · in $40.00 · not counting 2 transfers" in s
+        assert c.get("/api/search?start=2026-11-01").json()["sums"] == "out $40.00 · in $40.00 · not counting 2 transfers"
 
 
 # ---------------------------------------------------------------- 1.3.0: editor, bills from transactions, income
 
-def test_similar_merchants_bill_choice_income_and_rows(tmp_path, monkeypatch):
+def test_similar_merchants_bill_choice_and_income(tmp_path, monkeypatch):
     from datetime import timedelta
     t = D.today()
     day = lambda n: (t - timedelta(days=n)).isoformat()
@@ -675,27 +678,23 @@ def test_similar_merchants_bill_choice_income_and_rows(tmp_path, monkeypatch):
                                                     "similar": [s["key"] for s in d["similar"]] + ["not a real key"]}, headers=H)
         assert {c.get(f"/api/transactions/plaid/{i}").json()["display_name"] for i in ("a1", "a2", "a3")} == {"Amazon"}
         # Make the gym charge a bill from the transaction; the form is filled in.
-        form = c.get("/api/bills/form?source=plaid&id=g1").text
-        assert 'value="Gym Club"' in form.replace("GYM CLUB", "Gym Club") or 'value="GYM CLUB"' in form
-        assert 'data-from-txn="g1"' in form and 'value="45.00"' in form
+        form = c.get("/api/bills/prefill?source=plaid&id=g1").json()
+        assert form["name"].lower() == "gym club" and form["amount"] == 45.0 and form["from_txn"] == "g1"
         bid = c.post("/api/bills", json={"name": "Gym", "match": "gym club", "amount": "45", "from_txn": "g1"},
                      headers=H).json()["id"]
         assert c.get("/api/transactions/plaid/g1").json()["bill"] == "Gym"
         # Mark it "not a bill": the tag goes away, and the bill no longer sees that charge.
         c.post("/api/transactions/plaid/g1", json={"bill_id": "0"}, headers=H)
         assert c.get("/api/transactions/plaid/g1").json()["bill"] is None
-        assert "no charge found" in c.get("/bills").text
+        assert "no charge found" in c.get("/api/bills").json()["bills"][0]["subtitle"]
         # Recurring income: biweekly paycheck averaging the deposits, shown apart from bills.
         c.post("/api/bills", json={"name": "Paycheck", "match": "acme hospital payroll", "kind": "income",
                                    "cadence": "biweekly", "varies": True}, headers=H)
-        page = c.get("/bills").text
-        assert "Recurring income" in page and "+$2,050.00" in page
+        d = c.get("/api/bills").json()
+        income = d["income"][0]
+        assert [b["name"] for b in d["bills"]] == ["Gym"] and income["amount"] == "≈ +$2,050.00"
         assert c.get("/api/transactions/plaid/p1").json()["bill"] == "Paycheck"
-        home = c.get("/").text
-        assert "Paycheck" in home.split('id="scheduled-wrap"')[1].split('id="all"')[0]
-        # Rows render for in-place refresh.
-        r = c.post("/api/rows", json={"rows": [{"id": "a1"}, {"id": "p1", "review": True}]}, headers=H).json()["rows"]
-        assert "Amazon" in r["a1"] and 'class="tick"' in r["p1"]
+        assert income["id"] in d["scheduled"]["ids"] and c.get("/api/inbox").json()["scheduled"]["in"] == "+$2,050.00"
         names = c.get("/api/merchant-names").json()["names"]
         assert names[0] == "Amazon"
         # Categories are alphabetical.
@@ -718,12 +717,10 @@ def test_paycheck_sets_payday_and_pending_filter(tmp_path, monkeypatch):
         expected = (t + timedelta(days=10)).isoformat()
         from app.bills import coverage
         assert coverage(db, {"kind": "semimonthly", "days": [1, 15]}, t)["payday"].isoformat() == expected
-        assert "From your paycheck" in c.get("/bills").text
+        assert c.get("/api/bills").json()["paydays"]["paycheck"]["name"] == "Paycheck"
         # Pending only: just the pending transaction in the list.
-        all_list = c.get("/?pending=1").text.split('id="all"')[1]
-        assert "Corner Cafe" in all_list and "Book Barn" not in all_list
-        all_list = c.get("/").text.split('id="all"')[1]
-        assert "Book Barn" in all_list
+        assert listed(c.get("/api/inbox?pending=1").json()) == ["Corner Cafe"]
+        assert "Book Barn" in listed(c.get("/api/inbox").json())
 
 
 
@@ -742,9 +739,8 @@ def test_similar_merchants_are_chosen_one_by_one_and_renames_can_be_undone(tmp_p
         names = {i: c.get(f"/api/transactions/plaid/{i}").json()["display_name"] for i in ("d1", "f1", "p1")}
         assert names == {"d1": "Washington Department of Licensing", "f1": "Washington State Ferries",
                          "p1": "Washington Department of Licensing"}
-        # The rename shows up in the list on Accounts, and undoing it restores the bank's name.
-        page = c.get("/accounts").text
-        assert "Renamed merchants" in page and 'data-key="washington state parks"' in page
+        # The rename shows up in the list in Settings, and undoing it restores the bank's name.
+        assert "washington state parks" in [r["key"] for r in c.get("/api/accounts").json()["rules"]]
         c.post("/api/rules/delete", json={"key": "washington state parks"}, headers=H)
         assert c.get("/api/transactions/plaid/p1").json()["display_name"] == "Washington State Parks"
         assert c.get("/api/transactions/plaid/d1").json()["display_name"] == "Washington Department of Licensing"
@@ -785,8 +781,9 @@ def test_archived_bill_keeps_old_tags_and_leaves_coverage(tmp_path, monkeypatch)
         assert c.post(f"/api/bills/{bid}/archive", json={}, headers=H).status_code == 200
         # Old charges keep the tag; the bill is listed under Archived and not in Scheduled.
         assert all(c.get(f"/api/transactions/plaid/r{i}").json()["bill"] == "Old Rent" for i in range(3))
-        assert "Archived" in c.get("/bills").text
-        assert "Old Rent" not in c.get("/").text.split('id="scheduled-wrap"')[1].split('id="all"')[0]
+        d = c.get("/api/bills").json()
+        assert [b["name"] for b in d["archived"]] == ["Old Rent"] and not d["bills"] and not d["scheduled"]["ids"]
+        assert c.get("/api/inbox").json()["scheduled"] is None
         # A charge after the archive date is not tagged.
         with db.connect() as conn:
             conn.execute("UPDATE bills SET archived_on=? WHERE id=?", ((months[1] + timedelta(days=1)).isoformat(), bid))
@@ -806,18 +803,17 @@ def test_tips_manual_automatic_and_cleared(tmp_path, monkeypatch):
         conn.execute("UPDATE transactions SET pending_amount=40.00 WHERE id IN ('r1', 'g1')")
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        page = c.get("/").text
         # Restaurant: automatic tip. Groceries: only a difference, not a tip.
-        assert "Tip +$7.20 · 18%" in page and "+$12.00 since pending" in page
+        assert shown(c, "r1")["tip"] == "Tip +$7.20 · 18%" and shown(c, "r1")["change"] is None
+        assert shown(c, "g1")["tip"] is None and shown(c, "g1")["change"] == "+$12.00 since pending"
         # Haircut: a tip entered by hand, percent of the price before the tip.
         c.post("/api/transactions/plaid/h1", json={"tip": "10.00"}, headers=H)
         d = c.get("/api/transactions/plaid/h1").json()
-        assert d["tip"] == 10.0 and d["tip_is_manual"] and "Tip +$10.00 · 33%" in c.get("/").text
+        assert d["tip"] == 10.0 and d["tip_is_manual"] and shown(c, "h1")["tip"] == "Tip +$10.00 · 33%"
         assert c.post("/api/transactions/plaid/h1", json={"tip": "40"}, headers=H).status_code == 400
         # Clearing the automatic restaurant tip keeps it off; the change shows as a difference.
         c.post("/api/transactions/plaid/r1", json={"tip": None}, headers=H)
-        page = c.get("/").text
-        assert "Tip +$7.20" not in page and "+$7.20 since pending" in page
+        assert shown(c, "r1")["tip"] is None and shown(c, "r1")["change"] == "+$7.20 since pending"
         assert "tip" in c.get("/export.csv").text.splitlines()[0]
 
 
@@ -839,20 +835,19 @@ def test_filters_reset_accounts_short_names_visibility_and_details(tmp_path, mon
         conn.execute("UPDATE transactions SET raw=? WHERE id='a1'", (_json.dumps(raw),))
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        # Short name on the pill, full name elsewhere; less used goes behind More; archived is hidden.
+        # Short name on the pill, full name elsewhere; less used goes last; archived is hidden.
         c.post("/api/accounts/card/rename", json={"name": "", "short_name": "Rewards", "visibility": "everyday"}, headers=H)
         c.post("/api/accounts/ira/rename", json={"name": "", "visibility": "less"}, headers=H)
         c.post("/api/accounts/old/rename", json={"name": "", "visibility": "archived"}, headers=H)
-        home = c.get("/").text
-        pills = home.split('id="filters"')[1].split("</div>")[0]
-        assert ">Rewards<" in pills and "less-used" in pills and "Retirement IRA" in pills
-        assert "Old Store Card" not in pills and "More (1)" in pills
-        assert "Acme Rewards Visa Signature" in home.split('id="all"')[1]
+        home = c.get("/api/inbox").json()
+        assert [(a["name"], a["visibility"]) for a in home["accounts"]] == [("Rewards", "everyday"), ("Retirement IRA", "less")]
+        assert shown(c, "a1")["account"] == "Acme Rewards Visa Signature"
         # Filters come from the request only, so a plain reload shows everything.
-        assert "Book Barn" not in c.get("/?account=card").text.split('id="all"')[1]
-        assert "Book Barn" in c.get("/").text.split('id="all"')[1]
-        # The archived account with a balance is flagged on Accounts.
-        assert "still counts in coverage" in c.get("/accounts").text
+        assert listed(c.get("/api/inbox?account=card").json()) == ["Corner Cafe"]
+        assert listed(home) == ["Corner Cafe", "Book Barn"]
+        # The archived account with a balance is flagged in Settings.
+        old = next(a for a in c.get("/api/accounts").json()["accounts"] if a["id"] == "old")
+        assert "still counts in coverage" in old["warn"]
         # Details from Plaid's record.
         d = c.get("/api/transactions/plaid/a1").json()["details"]
         assert d["time"] == "10:42\u202fam" and "channel" not in d and d["store"] == "42"
@@ -860,7 +855,6 @@ def test_filters_reset_accounts_short_names_visibility_and_details(tmp_path, mon
         assert d["maps"].startswith("https://maps.apple.com/?ll=47.1,-122.2")
         assert d["logo"].endswith("cafe.png") and d["counterparties"] == [{"name": "Square", "type": "payment terminal"}]
         assert d["original"].startswith("SQ *CORNER CAFE 0042")
-        assert "https://*.plaid.com" in c.get("/").headers["content-security-policy"]
         assert d["shop"] is None and "mcc" not in d and "confidence" not in d
 
 
@@ -889,7 +883,7 @@ def test_plaid_link_gets_a_per_page_style_nonce(tmp_path, monkeypatch):
     seed(db, [], accounts=[])
     with TestClient(create_app(settings, background_sync=False)) as c:
         c.cookies.set("finance_session", "tok")
-        pages = [c.get("/accounts"), c.get("/accounts")]
+        pages = [c.get("/link?link=connect"), c.get("/oauth-return")]
     nonces = []
     for r in pages:
         tag = re.search(r'link-initialize\.js" nonce="([^"]+)"', r.text)
@@ -900,7 +894,7 @@ def test_plaid_link_gets_a_per_page_style_nonce(tmp_path, monkeypatch):
     assert nonces[0] != nonces[1]  # a new nonce for every page
 
 
-def test_search_multi_select_flow_and_quick_dates(tmp_path, monkeypatch):
+def test_search_multi_select_and_flow(tmp_path, monkeypatch):
     rows = [("s1", "card", "2026-11-03", "BOOK BARN", "Book Barn", 12.0, 0, "GENERAL_MERCHANDISE", "X", 1),
             ("s2", "card2", "2026-11-04", "CORNER CAFE", "Corner Cafe", 6.0, 0, "FOOD_AND_DRINK", "FOOD_AND_DRINK_RESTAURANT", 1),
             ("s3", "card3", "2026-11-05", "TOY TOWN", "Toy Town", 30.0, 0, "GENERAL_MERCHANDISE", "X", 1),
@@ -917,8 +911,7 @@ def test_search_multi_select_flow_and_quick_dates(tmp_path, monkeypatch):
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
         def found(qs):
-            page = c.get("/search?" + qs).text.split("result")[1]
-            return {n for n in ("Book Barn", "Corner Cafe", "Toy Town") if n in page}
+            return set(listed(c.get("/api/search?" + qs).json()))
         assert found("account=card&account=card2") == {"Book Barn", "Corner Cafe"}
         cats = {x["name"]: x["id"] for x in c.get("/api/categories").json()["categories"]}
         assert found(f"category={cats['Restaurants']}&category={cats['Shopping']}") == {"Book Barn", "Corner Cafe", "Toy Town"}
@@ -926,15 +919,8 @@ def test_search_multi_select_flow_and_quick_dates(tmp_path, monkeypatch):
         assert found("tipped=1") == {"Corner Cafe"}
         assert found("pending=1") == {"Book Barn"} and found("changed=1") == {"Toy Town"}
         assert found("transfers=1") == {"Book Barn"} and found("transfers=1&pending=1") == set()
-        page = c.get("/search").text
-        assert page.count('class="filter quick-month') == 12 and page.count('class="filter quick-year') == 5
-        assert 'type="text" class="lazy-date"' in page
-        # A month and a year together read back as both chosen; a whole year as just the year.
-        both = c.get("/search?start=2024-01-01&end=2024-01-31").text
-        assert 'quick-month on" data-month="1"' in both and 'quick-year on" data-year="2024"' in both
-        year = c.get("/search?start=2025-01-01&end=2025-12-31").text
-        assert 'quick-year on" data-year="2025"' in year and "quick-month on" not in year
-        assert "account=card&amp;account=card2" in c.get("/search?account=card&account=card2").text  # export keeps both
+        assert len(c.get("/api/search").json()["years"]) == 5
+        assert c.get("/api/search?account=card&account=card2").json()["export_query"] == "account=card&account=card2"
         assert c.get("/export.csv?account=card2").text.count("Corner Cafe") == 1
 
 
@@ -963,7 +949,7 @@ def test_new_connection_lists_accounts_right_away_and_can_choose_accounts(tmp_pa
             assert conn.execute("SELECT name FROM accounts WHERE account_id='new1'").fetchone()[0] == "Spare Card"
         c.post("/api/plaid/link-token", json={"item_id": "item-1", "accounts": True}, headers=H)
         assert seen["args"] == ("access-1", True)
-        assert 'class="ghost choose-accounts"' in c.get("/accounts").text
+        assert "item-1" in [x["id"] for x in c.get("/api/accounts").json()["connections"]]
         # Choosing accounts again: the app reports how many new accounts Plaid now shares.
         assert c.post("/api/plaid/updated", json={"item_id": "item-1", "selected": 2}, headers=H).json()["added"] == 0
         fake._accounts.append({"account_id": "new2", "name": "Other Card", "mask": "0002", "type": "credit",
@@ -1098,8 +1084,7 @@ def test_monthly_cash_flow_buckets(tmp_path, monkeypatch):
     assert oct_["kept"] == 2770.0 and oct_["rate"] == 92
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        page = c.get("/insights")
-        assert page.status_code == 200 and 'id="insights-data"' in page.text
+        assert c.get("/api/insights").json()["months"]
         # A category set to count as saving moves its spending into Saved.
         cats = {x["name"]: x for x in c.get("/api/categories").json()["categories"]}
         r = c.post("/api/categories", json={"id": cats["Restaurants"]["id"], "name": "Restaurants",
@@ -1160,7 +1145,7 @@ def test_manual_accounts_and_balances_api(tmp_path, monkeypatch):
         assert c.post("/api/balances", json={"account_id": aid, "balance": "1", "day": "2999-01-01"}, headers=H).status_code == 400
         assert c.post("/api/balances", json={"account_id": "chk", "balance": "1"}, headers=H).status_code == 400  # Plaid
         assert c.post("/api/balances", json={"account_id": aid, "balance": "13000"}, headers=H).status_code == 200
-        assert "Retirement Plan" in c.get("/insights").text
+        assert "Retirement Plan" in [a["name"] for a in c.get("/api/insights").json()["networth"]["accounts"]]
         assert c.post("/api/manual-accounts/delete", json={"id": "chk"}, headers=H).status_code == 400
         assert c.post("/api/manual-accounts/delete", json={"id": aid}, headers=H).status_code == 200
     with db.connect() as conn:
@@ -1218,15 +1203,14 @@ def test_month_spending_list_and_net_worth_toggle(tmp_path, monkeypatch):
                                                        ("chk", "Checking", "depository", 900.0, 900.0)])
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        html = c.get("/api/insights/spending?m=2026-10").text
-        assert html.index("Toy Town") < html.index("Book Barn") and "CARD PAYMENT" not in html
-        assert "Oct 4" in html  # rows show their date
+        items = c.get("/api/insights/spending?m=2026-10&format=json").json()["items"]
+        assert [(t["name"], t["date_label"][:5]) for t in items] == [("Toy Town", "Oct 4"), ("Book Barn", "Oct 3")]
         assert c.get("/api/insights/spending?m=bad").status_code == 400
         assert net_worth(db, date(2026, 11, 15))["now"]["net"] == 800.0
         assert c.post("/api/accounts/card/net-worth", json={"include": False}, headers=H).status_code == 200
         nw = net_worth(db, date(2026, 11, 15))
         assert nw["now"]["net"] == 900.0 and [a["name"] for a in nw["excluded"]] == ["Card A"]
-        assert "Left out" in c.get("/insights").text
+        assert [a["id"] for a in c.get("/api/insights").json()["networth"]["excluded"]] == ["card"]
         assert c.post("/api/accounts/nope/net-worth", json={"include": True}, headers=H).status_code == 404
 
 
@@ -1248,14 +1232,13 @@ def test_search_sort_orders(tmp_path, monkeypatch):
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
         def order(qs):
-            page = c.get("/search?" + qs).text.split("result")[1]
-            return sorted(("Book Barn", "Corner Cafe", "Acorn Toys"), key=page.index)
+            return listed(c.get("/api/search?" + qs).json())
         assert order("min=1") == ["Acorn Toys", "Corner Cafe", "Book Barn"]          # newest first
         assert order("min=1&sort=oldest") == ["Book Barn", "Corner Cafe", "Acorn Toys"]
         assert order("min=1&sort=name") == ["Acorn Toys", "Book Barn", "Corner Cafe"]
         assert order("min=1&sort=largest") == ["Acorn Toys", "Book Barn", "Corner Cafe"]
         assert order("min=1&sort=smallest") == ["Corner Cafe", "Book Barn", "Acorn Toys"]
-        assert "Nothing found" in c.get("/search?q=zzz&sort=name").text
+        assert c.get("/api/search?q=zzz&sort=name").json()["title"] == "0 results"
 
 
 def test_bill_learns_merchant_from_hand_tagged_charge(tmp_path, monkeypatch):
@@ -1298,15 +1281,14 @@ def test_find_bills_asks_before_adding_and_search_finds_bill_names(tmp_path, mon
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
         r = c.post("/api/bills/detect", json={}, headers=H).json()
-        assert r["count"] == 3 and "Phone Co" in r["html"] and count() == 0  # shown, not added
+        assert r["count"] == 3 and "Phone Co" in [x["name"] for x in r["items"]] and count() == 0  # shown, not added
         ok = c.post("/api/bills/add-detected", json={"add": ["phone co"], "ignore": ["rent co"]}, headers=H).json()
         assert ok["added"] == 1 and count() == 1
         r = c.post("/api/bills/detect", json={}, headers=H).json()
-        assert r["count"] == 1 and "Photo App" in r["html"]  # rent set aside for good, phone already added
+        assert [x["name"] for x in r["items"]] == ["Photo App"]  # rent set aside for good, phone already added
         with db.connect() as conn:
             conn.execute("UPDATE bills SET name='Creative Suite Plan', match='photo app', amount=22.99, due_day=4 WHERE match='phone co'")
-        page = c.get("/search?q=suite").text
-        assert "Photo App" in page and "Phone Co" not in page
+        assert set(listed(c.get("/api/search?q=suite").json())) == {"Photo App"}
 
 
 def test_payment_in_transit_both_directions(tmp_path):
@@ -1572,8 +1554,8 @@ def test_contribution_limits_and_tax_year(tmp_path, monkeypatch):
                       headers=H).status_code == 200
         plan = limits(db, D(2026, 11, 15))["years"][0]["plans"][0]
         assert plan["amount"] == 6120.5 and plan["limit"] == 24500
-        page = c.get("/insights").text
-        assert "Contribution limits" in page and "Investments" in page
+        d = c.get("/api/insights").json()
+        assert d["limits"]["years"] and d["investments"]["accounts"]
 
 
 def test_over_a_contribution_limit_is_flagged(tmp_path, monkeypatch):
@@ -1826,7 +1808,7 @@ def test_entered_balances_anchor_gains_and_ira_transfers_count(tmp_path, monkeyp
         c.cookies.set("finance_session", "tok")
         assert c.post("/api/investments/tax-year", json={"id": "t2", "year": 0}, headers=H).status_code == 200
         assert c.post("/api/investments/tax-year", json={"id": "t1", "year": 2025}, headers=H).status_code == 400
-        assert "?v=" in c.get("/insights").text
+        assert c.get("/api/insights").status_code == 200
     y = limits(db, D(2026, 11, 15))["years"][0]
     assert y["ira"] == 250.0 and [c["id"] for c in y["ira_ignored"]] == ["t2"]
 
@@ -1888,7 +1870,7 @@ def test_ira_contributions_from_a_recurring_bill(tmp_path, monkeypatch):
         assert sorted(c_["source"] for c_ in y["ira_items"]) == ["YNAB", "YNAB", "the recurring bill"]
         assert c.post("/api/investments/tax-year", json={"id": "bill:c11", "year": 0}, headers=H).status_code == 200
         assert limits(db, D(2026, 11, 20))["years"][0]["ira"] == 500.0
-        assert "contributions are the recurring bill" in c.get("/insights").text
+        assert [a["bill"] for a in c.get("/api/insights").json()["limits"]["ira_accounts"]] == [bill]
         assert c.post("/api/investments/contribution-bill", json={"account_id": "roth", "bill_id": ""}, headers=H).status_code == 200
     assert limits(db, D(2026, 11, 20))["years"][0]["ira"] == 500.0
 
@@ -1934,7 +1916,7 @@ def test_loans_pslf_count_and_projection(tmp_path, monkeypatch):
         assert p["last_month"] == "2028-12" and p["to_pay"] == 6250.0
         assert p["forgiven"] == project(24000, 3.4, 250, 25)["balance"] and 18000 < p["forgiven"] < 19500
         assert loan["recert_days"] == (D(2027, 4, 8) - today).days
-        assert "Loans" in c.get("/insights").text
+        assert [x["id"] for x in c.get("/api/insights").json()["loans"]] == [aid]
         # It counts in net worth as a debt.
         from app.insights import net_worth
         nw = net_worth(db, today)
@@ -2158,43 +2140,26 @@ def test_inbox_tab_badge(tmp_path, monkeypatch):
     db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        page = c.get("/bills").text
-        assert 'id="tab-badge" aria-label="2 to review">2</span>' in page
+        assert c.get("/api/inbox").json()["badges"] == {"inbox": 2, "accounts": 0}
         with db.connect() as conn:
             conn.execute("UPDATE transactions SET reviewed=1")
-        assert 'aria-label="0 to review" hidden>0</span>' in c.get("/bills").text
-        assert 'id="tab-badge-accounts" aria-label="0 to fix" hidden>0</span>' in c.get("/bills").text
+        assert c.get("/api/inbox").json()["badges"] == {"inbox": 0, "accounts": 0}
         with db.connect() as conn:
             conn.execute("UPDATE plaid_items SET status='login_required'")
-        assert 'id="tab-badge-accounts" aria-label="1 to fix">1</span>' in c.get("/bills").text
         inbox = c.get("/api/inbox").json()
+        assert inbox["badges"]["accounts"] == 1
         assert inbox["attention"] == 1 and len(inbox["attention_names"]) == 1   # which bank, for the Inbox notice
 
 
-def test_web_push_encryption_and_messages(tmp_path, monkeypatch):
-    import httpx as _httpx
-    import json as _json
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from app.push import b64u, new_issues, new_purchases, decrypt, encrypt, send, unb64u, vapid_keys
+def test_messages_after_a_sync(tmp_path, monkeypatch):
+    from app.push import new_issues, new_purchases
     from app.ledger import list_transactions, resolve
-    # A browser's keys; what the app encrypts, the browser can read.
-    ua = ec.generate_private_key(ec.SECP256R1())
-    p256dh = b64u(ua.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
-    auth = b64u(b"0123456789abcdef")
-    msg = encrypt(b'{"title":"Hi"}', p256dh, auth)
-    assert msg[20] == 65 and decrypt(msg, ua, auth) == b'{"title":"Hi"}'
-
     rows = [("a", "card", "2026-11-15", "CORNER CAFE", "Corner Cafe", 6.5, 0, "FOOD_AND_DRINK", "X", 0)]
     db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
     H = {"X-Finance": "1"}
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        key = c.get("/api/push/key").json()["key"]
-        assert len(unb64u(key)) == 65 and key == vapid_keys(db)[1]  # stable across calls
-        assert c.get("/sw.js").headers["service-worker-allowed"] == "/"
-        sub = {"endpoint": "https://push.example.test/abc", "keys": {"p256dh": p256dh, "auth": auth}}
-        assert c.post("/api/push/subscribe", json={"subscription": sub}, headers=H).status_code == 200
+        assert c.post("/api/apns/register", json={"token": "ab" * 32}, headers=H).status_code == 200
     # What was waiting when notifications were turned on isn't announced; a new charge is, once.
     seed(db, [("b", "card", "2026-11-16", "BOOK BARN", "Book Barn", 24.0, 0, "GENERAL_MERCHANDISE", "X", 0)])
     unreviewed = lambda: resolve(db, list_transactions(db, reviewed=False, limit=300))
@@ -2235,50 +2200,28 @@ def test_web_push_encryption_and_messages(tmp_path, monkeypatch):
     set_kinds(db, {"connections": True, "transactions": True})
     assert new_purchases(db, unreviewed()) is None and new_issues(db, [i3]) is None
 
-    seen = []
 
-    def handler(request):
-        seen.append(request)
-        return _httpx.Response(201 if "abc" in str(request.url) else 410)
-    with db.connect() as conn:
-        conn.execute("INSERT INTO push_subs (endpoint, p256dh, auth) VALUES ('https://push.example.test/gone', ?, ?)", (p256dh, auth))
-    client = _httpx.AsyncClient(transport=_httpx.MockTransport(handler))
-    assert asyncio.run(send(db, {"title": "T", "badge": 1}, "https://finance.example.test", client)) == 1
-    r = seen[0]
-    assert r.headers["content-encoding"] == "aes128gcm" and r.headers["authorization"].startswith("vapid t=")
-    assert _json.loads(decrypt(r.content, ua, auth)) == {"title": "T", "badge": 1}
-    with db.connect() as conn:  # the gone subscription is dropped
-        assert [x[0] for x in conn.execute("SELECT endpoint FROM push_subs")] == ["https://push.example.test/abc"]
-
-
-def test_all_caught_up_clears_other_devices(tmp_path, monkeypatch):
-    import app.main as main_mod
-    sent = []
-
-    async def fake_send(db, message, subject, client=None, skip=""):
-        sent.append((message, skip))
-        return 1
-    monkeypatch.setattr(main_mod, "push_send", fake_send)
-    rows = [("a", "card", "2026-11-15", "SHOP", "Shop", 5.0, 0, "GENERAL_MERCHANDISE", "X", 0)]
-    db, app = client_with(tmp_path, monkeypatch, rows, [("card", "Card A", "credit", 0, None)])
-    H = {"X-Finance": "1"}
-    with TestClient(app) as c:
+def test_signed_in_page_and_the_way_back_to_a_screen(tmp_path, monkeypatch):
+    """The app opens a screen's address to sign in: signed out it goes to the sign-in page and comes back
+    to the same address, which then answers with one small page and none of the data."""
+    app = signed_in_client(tmp_path, monkeypatch)
+    with Database(tmp_path / "finance.db").connect() as conn:
+        conn.execute("INSERT INTO passkeys (credential_id, public_key, sign_count, label) VALUES (x'01', x'02', 0, 'Phone')")
+        conn.execute("INSERT INTO transactions (source, id, account_id, date, name, amount) "
+                     "VALUES ('plaid', 't1', 'c1', '2026-11-15', 'Corner Bakery', 5)")
+    with TestClient(app, follow_redirects=False) as c:
+        for path in ("/", "/bills", "/accounts", "/insights", "/search"):
+            r = c.get(path + "?account=c1")
+            assert r.status_code == 303 and r.headers["location"] == f"/login?next={path}"
+        assert c.get("/link").headers["location"] == "/login"
         c.cookies.set("finance_session", "tok")
-        db.set_kv("push_last_badge", "1")
-        clear = lambda: c.post("/api/push/all-clear", json={"endpoint": "https://push.example.test/me"}, headers=H).json()
-        assert clear() == {"sent": 0}                          # setting off
-        c.post("/api/push/settings", json={"clear_others": True}, headers=H)
-        assert clear() == {"sent": 0}                          # one still waiting
-        with db.connect() as conn:
-            conn.execute("UPDATE transactions SET reviewed=1")
-        assert clear() == {"sent": 1}
-        msg, skip = sent[-1]
-        assert msg["title"] == "All caught up" and msg["quiet"] and msg["badge"] == 0 and skip.endswith("/me")
-        assert clear() == {"sent": 0}                          # only once until something new is pushed
+        for path in ("/", "/bills", "/accounts", "/insights", "/search"):
+            r = c.get(path)
+            assert r.status_code == 200 and "signed in" in r.text and "Corner Bakery" not in r.text
 
 
 def test_bills_transit_panel_counts_only_what_is_counted(tmp_path, monkeypatch):
-    """The In transit panel's total leaves out an item with no match after 7 days, and opens for it."""
+    """The In transit panel's total leaves out an item with no match after 7 days."""
     import app.main as main_mod
     db, app = client_with(tmp_path, monkeypatch, [], [("sav", "Savings Co", "depository", 5000.0, 5000.0),
                                                       ("card", "Card A", "credit", 0, None)])
@@ -2289,19 +2232,15 @@ def test_bills_transit_panel_counts_only_what_is_counted(tmp_path, monkeypatch):
     monkeypatch.setattr(main_mod, "coverage", lambda *a, **kw: dict(real(*a, **kw), transit=items))
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        html = c.get("/bills").text
-        head = html.split('id="transit"')[1].split("</summary>")[0]
-        assert html.count('id="transit" open') == 1
-        assert "$300.00" in head and "$350.00" not in head
-        assert "1 with no match after 7 days" in head
-        d = c.get("/api/bills").json()["transit"]  # the native app's version agrees
+        d = c.get("/api/bills").json()["transit"]
         assert d["total"] == "$300.00" and d["late"] == "1 with no match after 7 days"
         assert [t["status"] for t in d["items"]] == ["Waiting on Card A", "No match after 7 days · not counted"]
         assert d["items"][0]["title"] == "Savings Co to Card A" and [o["id"] for o in d["items"][0]["options"]] == ["card"]
-        items[1]["late"] = False
-        html = c.get("/bills").text
-        head = html.split('id="transit"')[1].split("</summary>")[0]
-        assert 'id="transit" open' not in html and "$350.00" in head
+    items[1]["late"] = False
+    with TestClient(create_app(make_settings(tmp_path, monkeypatch), background_sync=False)) as c:  # no saved answer
+        c.cookies.set("finance_session", "tok")
+        d = c.get("/api/bills").json()["transit"]
+        assert d["total"] == "$350.00" and d["late"] is None
 
 
 def test_full_backup_download(tmp_path, monkeypatch):
@@ -2378,22 +2317,16 @@ def test_apns_payload_token_and_send(tmp_path):
     assert "cc" * 32 not in left and "aa" * 32 in left              # gone device dropped
 
 
-def test_apns_register_and_combined_test_push(tmp_path, monkeypatch):
-    import app.main as main_mod
+def test_apns_register_and_test_push(tmp_path, monkeypatch):
     from app.apns import APNs
     db, app = client_with(tmp_path, monkeypatch, [
         ("w1", "card", D.today().isoformat(), "CORNER GROCER", "Corner Grocer", 20.0, 0, "FOOD_AND_DRINK", "X", 0)],
         [("card", "Card A", "credit", 0, None)])
     calls = []
 
-    async def fake_web(db_, message, subject, client=None, skip=""):
-        calls.append(("web", message["title"], skip))
-        return 0
-
     async def fake_apns(self, db_, message, skip="", client=None):
-        calls.append(("apns", message["title"], skip))
+        calls.append(message["title"])
         return 1
-    monkeypatch.setattr(main_mod, "push_send", fake_web)
     monkeypatch.setattr(APNs, "send", fake_apns)
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
@@ -2404,29 +2337,27 @@ def test_apns_register_and_combined_test_push(tmp_path, monkeypatch):
             assert conn.execute("SELECT env FROM apns_devices WHERE token=?", ("ab" * 32,)).fetchone()[0] == "sandbox"
             assert conn.execute("SELECT 1 FROM push_told WHERE id='w1'").fetchone()  # waiting isn't news
         r = c.post("/api/push/test", headers=H)
-        assert r.status_code == 200 and r.json()["sent"] == 1          # counted from the app device
-        assert ("web", "Notifications are on", "") in calls and ("apns", "Notifications are on", "") in calls
+        assert r.status_code == 200 and r.json()["sent"] == 1 and calls == ["Notifications are on"]
         assert c.post("/api/apns/unregister", json={"token": "ab" * 32}, headers=H).status_code == 200
     with db.connect() as conn:
         assert not conn.execute("SELECT 1 FROM apns_devices").fetchone()
 
 
 def test_server_update_line(tmp_path, monkeypatch):
-    """The standalone server's update status shows at the bottom of Accounts; nothing without it."""
+    """The standalone server's update status shows at the bottom of Settings; nothing without it."""
     db, app = client_with(tmp_path, monkeypatch, [], [("card", "Card A", "credit", 0, None)])
     with TestClient(app) as c:
         c.cookies.set("finance_session", "tok")
-        assert 'id="server-update"' not in c.get("/accounts").text
-        assert c.get("/api/server-update").json() == {}
+        assert c.get("/api/accounts").json()["version"] is None
         (tmp_path / "update.json").write_text(json.dumps({
             "state": "updating", "version": "2.2.16", "rev": "aaaaaaa", "at": "2026-11-20T03:00:00+00:00",
             "target_version": "2.2.17", "target_rev": "bbbbbbb"}))
-        page = c.get("/accounts").text
-        assert 'data-state="updating"' in page and "installing 2.2.17 (bbbbbbb)" in page and "7:00 PM" in page
+        d = c.get("/api/accounts").json()
+        assert d["updating"] and "installing 2.2.17 (bbbbbbb)" in d["version"] and "7:00 PM" in d["version"]
         (tmp_path / "update.json").write_text(json.dumps({
             "state": "current", "version": "2.2.17", "rev": "bbbbbbb", "at": "2026-11-20T03:05:00+00:00"}))
-        assert c.get("/api/server-update").json()["state"] == "current"
-        assert "Version 2.2.17 (bbbbbbb), installed" in c.get("/accounts").text
+        d = c.get("/api/accounts").json()
+        assert not d["updating"] and d["version"].startswith("Version 2.2.17 (bbbbbbb), installed")
 
 
 def signed_in_client(tmp_path, monkeypatch):
@@ -2448,8 +2379,7 @@ def test_signin_code_signs_in_another_device_once(tmp_path, monkeypatch):
         assert other.post("/api/sync", headers=H).status_code == 401
         r = other.post("/api/signin-code/use", json={"code": code.lower().replace("-", " ")}, headers=H)
         assert r.status_code == 200 and "finance_session" in r.cookies
-        assert other.get("/accounts").status_code == 200
-        assert "Sign in another device" in other.get("/accounts").text
+        assert other.get("/api/accounts").status_code == 200
         # Works once.
         other.cookies.clear()
         assert other.post("/api/signin-code/use", json={"code": code}, headers=H).status_code == 401
@@ -2496,8 +2426,7 @@ def test_sidebar_summary_for_the_mac_app(tmp_path, monkeypatch):
         assert d["accounts"] == [{"id": "c1", "name": "Acme Checking", "balance": "$1,234.50", "type": "depository"}]
 
 
-def test_inbox_json_matches_the_page(tmp_path, monkeypatch):
-    import re
+def test_inbox_for_the_app(tmp_path, monkeypatch):
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
     app = signed_in_client(tmp_path, monkeypatch)
@@ -2521,11 +2450,8 @@ def test_inbox_json_matches_the_page(tmp_path, monkeypatch):
         assert c.get("/api/inbox").status_code == 401
         c.cookies.set("finance_session", "tok")
         d = c.get("/api/inbox").json()
-        page = c.get("/").text
-        review_html = re.findall(r'data-id="([^"]+)"', page.split('id="inbox"')[1].split("</ul>")[0])
-        all_html = re.findall(r'data-id="([^"]+)"', page.split('id="all"')[1])
-        assert [t["id"] for t in d["to_review"]] == review_html == ["t1"]
-        assert [t["id"] for g in d["groups"] for t in g["items"]] == all_html == ["t4", "t2", "t3"]
+        assert [t["id"] for t in d["to_review"]] == ["t1"]
+        assert [t["id"] for g in d["groups"] for t in g["items"]] == ["t4", "t2", "t3"]
         assert d["groups"][0]["label"] == "Today" and d["next"] is None
         assert d["scheduled"]["next"].startswith("Next ") and d["scheduled"]["next"].endswith(" · $3,000.00 · Lakeside Rent")
         t3 = next(t for g in d["groups"] for t in g["items"] if t["id"] == "t3")
@@ -2615,7 +2541,7 @@ def test_accounts_json_for_the_native_app(tmp_path, monkeypatch):
         assert conn_["name"] == "Acme" and conn_["ok"] and conn_["subtitle"] == "Not synced yet"
         assert d["ynab"] == ""  # YNAB is no longer synced; with nothing imported there is no line
         assert d["categories"] and d["categories"][0]["color"].startswith("#") and d["kinds"][0]["id"] == "spending"
-        assert d["rules"] == [] and d["push_clear_others"] is False and len(d["colors"]) == 10
+        assert d["rules"] == [] and len(d["colors"]) == 10
         # For the Settings pages: owed is negative, the connection it belongs to, and the net worth switch.
         assert a["worth"] == "-$40.00" and a["connection"] == "i1" and a["institution"] == "Acme" and a["in_net_worth"]
         assert c.post("/api/accounts/k1/net-worth", json={"include": False}, headers=H).status_code == 200
@@ -2625,7 +2551,7 @@ def test_accounts_json_for_the_native_app(tmp_path, monkeypatch):
         r = c.post("/api/push/settings", json={"kinds": {"credits": False, "nonsense": False}}, headers=H).json()
         assert r["kinds"] == {"transactions": True, "connections": True, "credits": False, "prices": True, "recap": True}
         d = c.get("/api/accounts").json()
-        assert d["notifications"]["credits"] is False and d["push_clear_others"] is False
+        assert d["notifications"]["credits"] is False
         page = c.get("/link?link=connect").text  # Plaid alone, for the native sheet: no tab bar
         assert "Bank connection" in page and 'class="tabbar"' not in page
 
@@ -3413,5 +3339,5 @@ def test_account_entered_by_hand_keeps_its_imported_history(tmp_path, monkeypatc
     assert flows(db, ["manual:plan"]) == {"manual:plan": [("2026-08-10", 250.0)]}
     with TestClient(create_app(settings, background_sync=False)) as c:
         c.cookies.set("finance_session", "tok")
-        assert c.get("/insights").status_code == 200 and c.get("/accounts").status_code == 200
+        assert c.get("/api/insights").status_code == 200 and c.get("/api/accounts").status_code == 200
         assert c.get("/compare").status_code == 404

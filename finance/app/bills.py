@@ -87,13 +87,6 @@ def cadence_text(cadence: str | None) -> str:
     return f"Every {m // 12} years" if m % 12 == 0 else f"Every {m} months"
 
 
-class CadenceLabels(dict):
-    """For templates: cadence_label[b.cadence] reads any schedule."""
-
-    def __missing__(self, key):
-        return cadence_text(key)
-
-
 def advance(d: date, cadence: str, day: int | None = None) -> date:
     """The next occurrence after d."""
     if cadence == "biweekly":

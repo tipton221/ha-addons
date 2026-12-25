@@ -200,14 +200,6 @@ CREATE TABLE IF NOT EXISTS apns_devices (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Web Push subscriptions (one per device with the app installed and notifications allowed).
-CREATE TABLE IF NOT EXISTS push_subs (
-    endpoint        TEXT PRIMARY KEY,
-    p256dh          TEXT NOT NULL,
-    auth            TEXT NOT NULL,
-    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
 -- Transactions already announced by a notification (each is told once).
 CREATE TABLE IF NOT EXISTS push_told (
     id              TEXT PRIMARY KEY
@@ -409,6 +401,9 @@ class Database:
         conn.execute("UPDATE categories SET kind = CASE name WHEN 'Income' THEN 'income' "
                      "WHEN 'Transfers and payments' THEN 'transfer' WHEN 'Loans' THEN 'debt' "
                      "ELSE 'spending' END WHERE kind IS NULL")
+        # What browser notifications kept. They went away with the web pages.
+        conn.execute("DROP TABLE IF EXISTS push_subs")
+        conn.execute("DELETE FROM kv WHERE key IN ('vapid_private_pem', 'push_last_badge', 'push_clear_others')")
         # The few rows that are asked for all the time: to review, pending, and with another side.
         conn.execute("CREATE INDEX IF NOT EXISTS transactions_review ON transactions (source, date DESC) WHERE reviewed = 0")
         conn.execute("CREATE INDEX IF NOT EXISTS transactions_pending ON transactions (source, date DESC) WHERE pending = 1")

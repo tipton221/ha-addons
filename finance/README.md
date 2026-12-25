@@ -2,7 +2,9 @@
 
 Home Assistant add-on for a self-hosted personal finance tracker that pulls transactions from Plaid, served at its own HTTPS address through a Cloudflare Tunnel. Design notes and setup decisions are kept privately, outside this repository.
 
-It runs a small web app (FastAPI, SQLite) and a bundled `cloudflared` connector in one container. No ports are published: the app listens on `127.0.0.1:8080` inside the container, and the Cloudflare Tunnel is the only way in. Home Assistant ingress is not used.
+Every screen is in a native iPhone app that talks to this server's `/api/...`. In a browser there is only what needs one: the first set-up, signing in, and Plaid's own pages.
+
+It runs a small server (FastAPI, SQLite) and a bundled `cloudflared` connector in one container. No ports are published: the app listens on `127.0.0.1:8080` inside the container, and the Cloudflare Tunnel is the only way in. Home Assistant ingress is not used.
 
 ## Options
 
@@ -41,6 +43,13 @@ FINANCE_DATA_DIR=/tmp/fin .venv/bin/uvicorn app.main:create_app --factory --port
 Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions need the HTTPS address, because Plaid only redirects to registered HTTPS URIs.
 
 ## Status
+
+Version 2.2.83:
+
+- The web pages (Inbox, Recurring, Insights, Search, Settings) are gone, with their scripts, styles, manifest and service worker: the native app has had all of it for a while. Set-up, sign-in, `/link` and `/oauth-return` stay. The old addresses (`/`, `/bills`, `/accounts`, `/insights`, `/search`) answer with one small page that says you're signed in.
+- After signing in, `/login?next=/bills` goes back to that address, so the app shows the screen that asked. Only those five addresses are accepted.
+- Browser notifications (Web Push) are gone too: notifications go to the native app through Apple. What they kept in the database is removed at the first start.
+- The tests that read the pages read `/api/...` instead.
 
 Version 2.2.82:
 

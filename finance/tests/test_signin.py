@@ -107,7 +107,7 @@ def test_a_passkey_is_set_up_and_signs_in(device):
     assert set_up(first, phone).json() == {"ok": True}
     assert first.get("/api/inbox").status_code == 200
     # From then on: the sign-in page and Face ID.
-    assert later.get("/").headers["location"] == "/login" and 'id="signin"' in later.get("/login").text
+    assert later.get("/").headers["location"] == "/login?next=/" and 'id="signin"' in later.get("/login").text
     assert later.get("/api/inbox").status_code == 401
     assert sign_in(later, phone).json() == {"ok": True}
     assert later.get("/api/inbox").status_code == 200 and later.get("/").status_code == 200

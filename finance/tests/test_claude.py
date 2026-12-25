@@ -327,6 +327,7 @@ def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch)
     import time
 
     from app import main
+    from app.apns import APNs
     from app.main import create_app
     from test_app import make_settings
     signed_in_client(tmp_path, monkeypatch)
@@ -342,10 +343,10 @@ def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch)
     monkeypatch.setattr(main, "datetime", November)
     sent = []
 
-    async def push(_db, message, *_a, **_k):
+    async def push(_apns, _db, message, **_k):
         sent.append(message)
         return 1
-    monkeypatch.setattr(main, "push_send", push)
+    monkeypatch.setattr(APNs, "send", push)
     with db.connect() as conn:
         conn.execute("INSERT INTO apns_devices (token) VALUES ('ab')")
     fake = FakeClaude(anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x")))

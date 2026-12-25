@@ -35,15 +35,6 @@ def css_color(value: str) -> str:
     return f"var(--{value})" if value in COLORS else value
 
 
-def colors_css(db: Database) -> str:
-    """Per-category and per-bill color classes, so templates need no inline styles (blocked by the CSP)."""
-    with db.connect() as conn:
-        cats = conn.execute("SELECT id, color FROM categories").fetchall()
-        bills = conn.execute("SELECT id, color FROM bills").fetchall()
-    lines = [f".cat-{r['id']} {{ --c: {css_color(valid_color(r['color']))}; }}" for r in cats]
-    lines += [f".bill-{r['id']} {{ --c: {css_color(valid_color(r['color'], 'purple'))}; }}" for r in bills]
-    return "\n".join(lines) + "\n"
-
 STARTER_CATEGORIES = [
     ("Rent", "blue"), ("Utilities", "teal"), ("Insurance", "indigo"), ("Loans", "indigo"),
     ("Groceries", "green"), ("Restaurants", "orange"), ("Shopping", "pink"),
