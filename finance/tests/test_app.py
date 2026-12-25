@@ -2176,7 +2176,7 @@ def test_web_push_encryption_and_messages(tmp_path, monkeypatch):
     import json as _json
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    from app.push import after_sync_message, b64u, decrypt, encrypt, send, unb64u, vapid_keys
+    from app.push import b64u, new_issues, new_purchases, decrypt, encrypt, send, unb64u, vapid_keys
     from app.ledger import list_transactions, resolve
     # A browser's keys; what the app encrypts, the browser can read.
     ua = ec.generate_private_key(ec.SECP256R1())
@@ -2198,24 +2198,42 @@ def test_web_push_encryption_and_messages(tmp_path, monkeypatch):
     # What was waiting when notifications were turned on isn't announced; a new charge is, once.
     seed(db, [("b", "card", "2026-11-16", "BOOK BARN", "Book Barn", 24.0, 0, "GENERAL_MERCHANDISE", "X", 0)])
     unreviewed = lambda: resolve(db, list_transactions(db, reviewed=False, limit=300))
-    m = after_sync_message(db, unreviewed(), [], 2)
-    assert m["title"] == "Book Barn" and m["body"].startswith("$24.00 · Card A") and m["badge"] == 2
-    assert after_sync_message(db, unreviewed(), [], 2) is None
-    # Several at once, and a connection that broke.
+    def tell(found):
+        if found:
+            found[1]()  # a device took it
+            return found[0]
+    m = tell(new_purchases(db, unreviewed()))
+    assert m["title"] == "Book Barn" and m["body"].startswith("$24.00 · Card A") and m["url"] == "/" and "id" not in m
+    assert new_purchases(db, unreviewed()) is None
+    # Several at once: told until a device has taken it.
     seed(db, [("c", "card", "2026-11-16", "SHOP ONE", "Shop One", 3.0, 0, "X", "X", 0),
               ("d", "card", "2026-11-16", "SHOP TWO", "Shop Two", 4.0, 0, "X", "X", 0)])
-    m = after_sync_message(db, unreviewed(), [{"item_id": "i1", "institution": "Bank"}], 5)
-    assert m["title"] == "Connection needs attention" and "2 new transactions" in m["body"] and m["url"] == "/accounts"
-    assert after_sync_message(db, unreviewed(), [{"item_id": "i1", "institution": "Bank"}], 5) is None  # told once
+    assert new_purchases(db, unreviewed())[0]["title"] == tell(new_purchases(db, unreviewed()))["title"] == "2 new transactions"
+    assert new_purchases(db, unreviewed()) is None
+    # A bank that needs a sign-in has a message of its own: once, and again if it breaks after it worked.
+    i1 = {"item_id": "i1", "institution": "Bank"}
+    assert new_issues(db, [i1])[0]["title"] == "Bank needs you to sign in"
+    m = tell(new_issues(db, [i1]))
+    assert m["body"] == "Bank stopped syncing. Open Settings to sign in again." and m["url"] == "/accounts"
+    assert m["id"].startswith("connections-") and len(m["id"]) <= 64
+    assert new_issues(db, [i1]) is None and new_issues(db, []) is None
+    # One that says it will stop, and then does.
+    m = tell(new_issues(db, [i1 | {"ends": "Dec 31"}]))
+    assert m["body"] == "Bank stops syncing on Dec 31. Open Settings to sign in again."
+    assert new_issues(db, [i1 | {"ends": "Dec 31"}]) is None
+    i2 = {"item_id": "i2", "institution": "Other"}
+    m = tell(new_issues(db, [i1, i2]))
+    assert m["title"] == "2 banks need you to sign in" and "Bank stopped syncing. Other stopped syncing." in m["body"]
     # A kind that is switched off sends nothing, and is not replayed when it is switched back on.
     from app.push import set_kinds
     set_kinds(db, {"connections": False, "transactions": False})
     with db.connect() as conn:
         conn.execute("INSERT INTO transactions (id, source, account_id, date, name, amount, pending, reviewed) "
                      "VALUES ('quiet1','plaid','card','2026-11-16','Quiet Shop',3.0,0,0)")
-    assert after_sync_message(db, unreviewed(), [{"item_id": "i2", "institution": "Other"}], 5) is None
+    i3 = {"item_id": "i3", "institution": "Third"}
+    assert new_purchases(db, unreviewed()) is None and new_issues(db, [i3]) is None
     set_kinds(db, {"connections": True, "transactions": True})
-    assert after_sync_message(db, unreviewed(), [{"item_id": "i2", "institution": "Other"}], 5) is None
+    assert new_purchases(db, unreviewed()) is None and new_issues(db, [i3]) is None
 
     seen = []
 

@@ -14,7 +14,7 @@ from app.insights import account_series
 from app.ledger import list_transactions, resolve
 from app.main import create_app
 from app.plaid import PlaidError
-from app.push import after_sync_message
+from app.push import new_purchases
 from app.refunds import check_refunds
 from app.sync import PACIFIC, sync_all
 
@@ -211,7 +211,8 @@ def test_a_linked_charge_that_posts_a_sync_after_its_pending_one_left(db):
 def news(db):
     """The ids a notification would tell about now (each once)."""
     told = set(rows(db, "id", "push_told"))
-    after_sync_message(db, resolve(db, list_transactions(db, reviewed=False)), [], 0)
+    if found := new_purchases(db, resolve(db, list_transactions(db, reviewed=False))):
+        found[1]()
     return set(rows(db, "id", "push_told")) - told
 
 

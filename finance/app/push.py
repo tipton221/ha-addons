@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .alerts import alert_id
 from .db import Database
 
 log = logging.getLogger("finance.push")
@@ -155,43 +156,62 @@ def set_kinds(db: Database, changes: dict) -> dict[str, bool]:
     return now
 
 
-def after_sync_message(db: Database, rows: list[dict], issues: list[dict], badge: int) -> dict | None:
-    """What to send after a sync: new transactions to review (each told once; a posted charge whose
-    pending version was told isn't told again) and connections that newly need attention. A kind
-    that is switched off is still recorded as told, so turning it on later doesn't replay old news."""
+def listed(db: Database, key: str) -> set[str]:
+    """A list kept in the database: what was told about already."""
+    return set(json.loads(db.get_kv(key) or "[]"))
+
+
+def keep_list(db: Database, key: str, items) -> None:
+    db.set_kv(key, json.dumps(sorted(items)))
+
+
+def new_purchases(db: Database, rows: list[dict]):
+    """Transactions to review that weren't told about yet, as (message, told), or None. A posted charge
+    whose pending version was told isn't told again. With the switch off they're recorded as told all the
+    same, so turning it on later doesn't replay old news."""
     with db.connect() as conn:
-        told = {r["id"] for r in conn.execute("SELECT id FROM push_told")}
-        broken = set(json.loads(db.get_kv("push_broken") or "[]"))
-    new = [t for t in rows if t["id"] not in told and not (t.get("pending_id") and t["pending_id"] in told)]
-    now_broken = {i["item_id"] for i in issues}
-    fresh_issues = [i for i in issues if i["item_id"] not in broken]
-    with db.connect() as conn:
-        for t in new:
-            conn.execute("INSERT OR IGNORE INTO push_told VALUES (?)", (t["id"],))
-    db.set_kv("push_broken", json.dumps(sorted(now_broken)))
-    on = kinds(db)
-    if not on["transactions"]:
-        new = []
-    if not on["connections"]:
-        fresh_issues = []
-    if not new and not fresh_issues:
+        before = {r["id"] for r in conn.execute("SELECT id FROM push_told")}
+    new = [t for t in rows if t["id"] not in before and not (t.get("pending_id") and t["pending_id"] in before)]
+    if not new:
         return None
-    if fresh_issues:
-        names = ", ".join(i["institution"] or "A bank" for i in fresh_issues)
-        title, body = "Connection needs attention", f"{names}: open Accounts to reconnect."
-        if new:
-            body += f" Also {len(new)} new transaction{'s' if len(new) > 1 else ''} to review."
-        url = "/accounts"
-    elif len(new) == 1:
+
+    def told() -> None:
+        with db.connect() as conn:
+            conn.executemany("INSERT OR IGNORE INTO push_told VALUES (?)", [(t["id"],) for t in new])
+    if not kinds(db)["transactions"]:
+        told()
+        return None
+    if len(new) == 1:
         t = new[0]
         title = t["display_name"]
         body = f"{'+' if t['amount'] < 0 else ''}{money(t['amount'])} · {t['account_label']}" + (" · pending" if t["pending"] else "")
-        url = "/"
     else:
         title = f"{len(new)} new transactions"
         shown = new[:4]
         body = ", ".join(f"{t['display_name']} {'+' if t['amount'] < 0 else ''}{money(t['amount'])}" for t in shown)
         if len(new) > len(shown):
             body += f", and {len(new) - len(shown)} more"
-        url = "/"
-    return {"title": title, "body": body, "badge": badge, "url": url}
+    return {"title": title, "body": body, "url": "/"}, told
+
+
+def broken_keys(issues: list[dict]) -> set[str]:
+    """What's told about each bank that needs a sign-in: that it will stop is told, and once it has, again."""
+    return {i["item_id"] + (":ends" if i.get("ends") else "") for i in issues}
+
+
+def new_issues(db: Database, issues: list[dict]):
+    """Banks that newly need a sign-in, as (message, told), or None. issues are all that do now, with
+    ends (a day, as text) for one that still syncs until then."""
+    now, before = broken_keys(issues), listed(db, "push_broken")
+    fresh = [i for i in issues if not broken_keys([i]) <= before]
+    if not kinds(db)["connections"]:
+        fresh, before = [], before | now
+    if not fresh or before - now:  # one that works again is told about the next time it breaks
+        keep_list(db, "push_broken", before & now)
+    if not fresh:
+        return None
+    names = [i["institution"] or "A bank" for i in fresh]
+    title = f"{names[0]} needs you to sign in" if len(fresh) == 1 else f"{len(fresh)} banks need you to sign in"
+    said = [f"{n} stops syncing on {i['ends']}." if i.get("ends") else f"{n} stopped syncing." for n, i in zip(names, fresh)]
+    return ({"title": title, "body": " ".join(said) + " Open Settings to sign in again.", "url": "/accounts",
+             "id": alert_id("connections", broken_keys(fresh))}, lambda: keep_list(db, "push_broken", now))

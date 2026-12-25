@@ -42,6 +42,17 @@ Passkeys work on `http://localhost` for local testing. Plaid OAuth institutions 
 
 ## Status
 
+Version 2.2.80:
+
+- Notifications (`finance/app/alerts.py`): a message counts as told only once a device has accepted it. Requests to Apple are tried up to three times, and anything still waiting is tried again after 1, 5, 15, and then every 60 minutes. One message is worked out at a time, so two syncs can't send the same one.
+- Purchases still replace each other in one notification. Each reminder (a bank, a credit, a price, the recap) has its own and stays until it's opened or cleared.
+- A bank that hasn't synced for 12 hours is told once, whatever the reason, also when Plaid can't be reached at all. Only a bank that asks for a new sign-in counts as something to fix; `trouble` in `GET /api/accounts` says what is wrong with a connection.
+- Plaid's notice that a bank will ask for a new sign-in soon is kept with its day, told once, and offers the sign-in ahead of time.
+- An account its bank stopped listing is told once, and has a `note` in `GET /api/accounts`.
+- Money out of a card is never one side of a transfer, and neither is a deposit tagged to an income bill. Pairs like that from before are undone. `POST /api/transactions/plaid/{id}` with `no_transfer` says that a transaction isn't a transfer; `GET` shows `transfer` and `no_transfer`.
+- A webhook that comes during a sync leads to one more sync after it.
+- Setting the badge and clearing notifications share one connection to Apple, and clearing is only asked for at zero.
+
 Version 2.2.79:
 
 - A bill's next date follows the charge that paid it: one charge pays one bill, a changed price still counts as the payment, and days 29 to 31 come back after February. Income can be twice a month.

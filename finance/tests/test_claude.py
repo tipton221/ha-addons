@@ -346,6 +346,8 @@ def test_recap_is_told_once_and_a_failure_changes_nothing(tmp_path, monkeypatch)
         sent.append(message)
         return 1
     monkeypatch.setattr(main, "push_send", push)
+    with db.connect() as conn:
+        conn.execute("INSERT INTO apns_devices (token) VALUES ('ab')")
     fake = FakeClaude(anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x")))
     app = create_app(make_settings(tmp_path, monkeypatch), background_sync=False, claude_client=fake)
 
